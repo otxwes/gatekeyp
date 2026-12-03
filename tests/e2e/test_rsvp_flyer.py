@@ -184,6 +184,49 @@ def test_organizer_uploads_dedicated_card_art(
     attendee.watcher.expect_clean()
 
 
+def test_photo_card_trims_the_flyer_edge_outline(organizer_context, server):
+    """A border baked into the uploaded art must not survive as an outline on
+    the full-bleed card: the renderer trims ~1% off each source edge before
+    contain-fitting, so the card edge is the flyer's own ground colour."""
+    page = organizer_context.new_page()
+    page.goto(f"{server.base_url}/#/organize")
+    result = page.evaluate(
+        """async () => {
+            const src = document.createElement('canvas');
+            src.width = 400; src.height = 600;
+            const sx = src.getContext('2d');
+            sx.fillStyle = '#ec008c'; sx.fillRect(0, 0, 400, 600);
+            sx.fillStyle = '#2fd3c0'; sx.fillRect(80, 180, 240, 240);
+            sx.strokeStyle = '#7a62be'; sx.lineWidth = 3;
+            sx.strokeRect(1.5, 1.5, 397, 597);
+            const img = await new Promise((resolve) => {
+                const i = new Image();
+                i.onload = () => resolve(i);
+                i.src = src.toDataURL('image/png');
+            });
+            const card = document.createElement('canvas');
+            window.gkpInviteCard.render(card, {
+                cover: { type: 'image' },
+                coverImage: img,
+            });
+            const ctx = card.getContext('2d');
+            const at = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
+            return {
+                w: card.width,
+                h: card.height,
+                top: at(400, 2),
+                left: at(2, 600),
+                middle: at(400, 600),
+            };
+        }"""
+    )
+    assert result["w"] == 800 and result["h"] == 1200
+    assert result["top"][:3] == [236, 0, 140], result["top"]
+    assert result["left"][:3] == [236, 0, 140], result["left"]
+    r, g, b, a = result["middle"]
+    assert a > 0 and g > 150 and b > 150, (r, g, b, a)
+
+
 def test_organizer_changes_card_style_at_any_time(organizer_context, attendee_context, server):
     """The RSVP tab can save a new style later; the saved chip stays selected
     and a later RSVP renders the new style with no picker."""

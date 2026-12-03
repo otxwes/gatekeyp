@@ -13,6 +13,8 @@ against these values.
 
 from __future__ import annotations
 
+import math
+
 # Canonical cover presets — must stay in lock-step with COVER_PRESETS in
 # web/app.js and the drawPreset branches in web/invite_card.js.
 COVER_PRESET_IDS = ("none", "hatch", "keyline", "dots", "keyhole")
@@ -68,13 +70,32 @@ def contain_fit(
     return ((dst_w - dw) / 2, (dst_h - dh) / 2, dw, dh)
 
 
-def backdrop_crop(src_w: float, src_h: float) -> tuple[float, float, float, float]:
+def trim_inset(src_w: float, src_h: float) -> int:
+    """Per-edge trim for uploaded art, in source pixels.
+
+    Mirrors ``trimInset`` in web/invite_card.js: ~1% of the shorter side, at
+    least 1px, nothing for images too small to have a sensible interior. The
+    trim removes a border baked into the flyer's export before it can read as
+    an outline on the card. ``math.floor(x + 0.5)`` matches JS ``Math.round``
+    on exact halves (Python's ``round`` is banker's rounding).
+    """
+    short = min(src_w, src_h)
+    if not (short > 2):
+        return 0
+    return max(1, math.floor(short * 0.01 + 0.5))
+
+
+def backdrop_crop(src_w: float, src_h: float, inset: int = 0) -> tuple[float, float, float, float]:
     """Blurred-backdrop cover-crop window for the full-card upload path.
 
     Mirrors ``backdropCrop`` in web/invite_card.js: the letterbox around the
     contain-fitted art is filled with a blurred cover-extend of the same
-    picture, and that backdrop is cropped from the source with the
-    object-fit:cover math against the card (800x1200) — so the bands continue
-    the image instead of showing paper.
+    picture, and that backdrop is cropped from the same ``inset``-trimmed
+    source as the sharp art, with the object-fit:cover math against the card
+    (800x1200) — so the bands continue the image instead of showing paper.
     """
-    return cover_fit(src_w, src_h, CARD_W, CARD_H)
+    i = max(0, inset)
+    w = max(1.0, src_w - i * 2)
+    h = max(1.0, src_h - i * 2)
+    sx, sy, sw, sh = cover_fit(w, h, CARD_W, CARD_H)
+    return (sx + i, sy + i, sw, sh)

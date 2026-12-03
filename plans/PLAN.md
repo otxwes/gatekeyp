@@ -1046,3 +1046,97 @@ knockout) on **both** card types, large at the bottom without dominating.
       rule because it carries no key material.
 - [x] Verified: both card types decode the stamp (zxing-cpp, 260px); unit 403
       passed; e2e 61 passed; ruff clean; `node --check` OK.
+
+---
+
+# Round 10 (2026-12-03) — photo-card flyer edge outline
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Full-bleed photo invite cards stop showing a thin border baked into the uploaded flyer's own edge.
+
+**Architecture:** `drawImageFullCard` trims a small inset off the source before contain-fitting it, and the blurred backdrop crops the same trimmed region. `containFit` / `coverFit` stay pure and unchanged. A Python mirror plus the JXA pin keep the shipped JS math honest; a browser test renders a bordered flyer and samples the card edge.
+
+**Tech Stack:** Vanilla JS canvas (`web/invite_card.js`), Python mirror (`tests/card_ref.py`), JXA JavaScriptCore harness (`tests/jxa_stego_check.*`), Playwright e2e.
+
+**Spec:** This conversation — short design approved 2026-12-03. The outline is the flyer's own ~7px `#7a62be` border (proved by a borderless vs bordered test render), not a stroke the card draws.
+
+## Global Constraints
+
+- Card is 800×1200; the printed stamp (`STAMP_X/Y/SIZE`) must not move.
+- Trim = `max(1, round(min(srcW, srcH) * 0.01))` px per edge; 0 when the shorter side is ≤ 2px.
+- Removes borders up to ~1% of the shorter side; thicker frames need the constant bumped.
+- No new dependencies; `node --check web/app.js` and `node --check web/invite_card.js` must pass.
+- `coverFit` / `containFit` signatures and results are unchanged.
+
+## Review Focus
+
+- A 1×1 or 2×2 upload must not crash or produce a negative source rect.
+- A borderless photo must lose only ~1% per edge, not its content.
+- The blurred letterbox band must stay seamless (same trimmed region as the sharp art).
+- The stamp stays fully inside the card after the art rect shifts.
+- Re-encoding / stego embedding must not reintroduce a hard edge.
+
+---
+
+### Task 1: Trim the flyer edge in the full-bleed draw path
+
+**Files:**
+- Modify: `web/invite_card.js` (`trimInset`, `backdropCrop`, `drawBlurBackdrop`, `drawImageFullCard`)
+- Modify: `tests/card_ref.py` (`trim_inset`, `backdrop_crop(..., inset=0)`)
+- Modify: `tests/jxa_stego_check.py` (hook + expected vectors)
+- Modify: `tests/jxa_stego_check.js` (trim check)
+- Test: `tests/e2e/test_rsvp_flyer.py` (bordered-flyer pixel test)
+
+**Interfaces:**
+- Produces: `trimInset(srcW, srcH) -> number` (JS) / `trim_inset(src_w, src_h) -> int` (Python)
+- Produces: `backdropCrop(srcW, srcH, inset?) -> {sx, sy, sw, sh}` (offset crop of the trimmed source)
+- Consumes: existing `coverFit`, `containFit`
+
+- [x] **Step 1: Write the failing browser test**
+
+In `tests/e2e/test_rsvp_flyer.py`, add `test_photo_card_trims_the_flyer_edge_outline`. Render directly through the shipped module (no upload round-trip), with a 400×600 flyer: pink `#ec008c` ground, teal `#2fd3c0` centre block, and a 3px `#7a62be` border. Assert `card.width == 800`, `card.height == 1200`, edge samples at (400, 2) and (2, 600) are pink `(236, 0, 140)`, and the centre is teal (`g > 150`, `b > 150`).
+
+- [x] **Step 2: Run it to verify it fails**
+
+Run: `uv run pytest tests/e2e -m e2e -k trims_the_flyer_edge -q`
+Expected: FAIL — the edge samples are `(122, 98, 190)`.
+
+- [x] **Step 3: Add the trim math and use it**
+
+In `web/invite_card.js`:
+- `trimInset(srcW, srcH)`: `const short = Math.min(srcW, srcH); return short > 2 ? Math.max(1, Math.round(short * 0.01)) : 0;`
+- `backdropCrop(srcW, srcH, inset)`: crop `coverFit` on `srcW - 2i`, `srcH - 2i`, then offset `sx/sy` by `i`; default `i = 0` keeps the old vectors.
+- `drawBlurBackdrop(ctx, image, inset)`: pass `inset` to `backdropCrop`.
+- `drawImageFullCard`: compute `inset = trimInset(srcW, srcH)`, `tw/th` clamped to ≥ 1, `containFit(tw, th, ...)`, and draw `ctx.drawImage(image, inset, inset, tw, th, r.dx, r.dy, r.dw, r.dh)`.
+
+In `tests/card_ref.py`: add `trim_inset` using `math.floor(x + 0.5)` (matches JS `Math.round` for .5) and `backdrop_crop(..., inset=0)` with the same offset.
+
+- [x] **Step 4: Run the browser test to verify it passes**
+
+Run: `uv run pytest tests/e2e -m e2e -k trims_the_flyer_edge -q`
+Expected: PASS.
+
+- [x] **Step 5: Pin the helper in the JXA oracle**
+
+In `tests/jxa_stego_check.py`: hook `__test: { coverFit, containFit, backdropCrop, trimInset }`; add `trimInset` vectors `[1414,2000]→14`, `[400,600]→4`, `[200,300]→2`, `[250,250]→3`, `[100,100]→1`, `[2,2]→0`, `[1,100]→0`; add one `backdropCrop` vector with `inset=4`.
+In `tests/jxa_stego_check.js`: compare `C.trimInset` to each vector and `C.backdropCrop(400, 600, 4)` to its expected rect.
+
+- [x] **Step 6: Run the full verification**
+
+```bash
+uv run pytest -q
+uv run pytest tests/e2e -m e2e -q
+uv run ruff check src tests
+node --check web/app.js
+node --check web/invite_card.js
+```
+
+Expected: all green, ruff "All checks passed!".
+
+- [x] **Step 7: Commit**
+
+```bash
+git add web/invite_card.js tests/card_ref.py tests/jxa_stego_check.py tests/jxa_stego_check.js tests/e2e/test_rsvp_flyer.py plans/PLAN.md
+git commit -m "fix(web): trim the flyer edge outline from photo invite cards"
+```

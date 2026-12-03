@@ -192,12 +192,28 @@ window.gkpInviteCard = (function () {
     }
 
     /**
-     * Cover-crop window for the full-card backdrop: object-fit:cover against
-     * the card. Pure and deterministic — pinned against the Python oracle in
-     * the JXA check alongside coverFit / containFit.
+     * Trim window for uploaded art: ~1% of the shorter side off every edge,
+     * so a border baked into the flyer's export never reads as an outline on
+     * the card. Zero for tiny images (nothing sensible left to trim). Pure and
+     * deterministic — pinned against the Python oracle in the JXA check.
      */
-    function backdropCrop(srcW, srcH) {
-        return coverFit(srcW, srcH, CARD_W, CARD_H);
+    function trimInset(srcW, srcH) {
+        const short = Math.min(srcW, srcH);
+        return short > 2 ? Math.max(1, Math.round(short * 0.01)) : 0;
+    }
+
+    /**
+     * Cover-crop window for the full-card backdrop: object-fit:cover against
+     * the card, taken from the same `inset`-trimmed source as the sharp art.
+     * Pure and deterministic — pinned against the Python oracle in the JXA
+     * check alongside coverFit / containFit.
+     */
+    function backdropCrop(srcW, srcH, inset) {
+        const i = inset > 0 ? inset : 0;
+        const w = Math.max(1, srcW - i * 2);
+        const h = Math.max(1, srcH - i * 2);
+        const crop = coverFit(w, h, CARD_W, CARD_H);
+        return { sx: crop.sx + i, sy: crop.sy + i, sw: crop.sw, sh: crop.sh };
     }
 
     /**
@@ -208,11 +224,11 @@ window.gkpInviteCard = (function () {
      * picture instead of paper. Returns the crop used, or null if the image
      * has no pixels.
      */
-    function drawBlurBackdrop(ctx, image) {
+    function drawBlurBackdrop(ctx, image, inset) {
         const srcW = image.naturalWidth || image.width || 0;
         const srcH = image.naturalHeight || image.height || 0;
         if (!(srcW > 0) || !(srcH > 0)) return null;
-        const crop = backdropCrop(srcW, srcH);
+        const crop = backdropCrop(srcW, srcH, inset);
         const mid = document.createElement("canvas");
         mid.width = 96;
         mid.height = Math.max(1, Math.round((mid.width * CARD_H) / CARD_W));
@@ -239,10 +255,13 @@ window.gkpInviteCard = (function () {
     function drawImageFullCard(ctx, image) {
         const srcW = image.naturalWidth || image.width || 0;
         const srcH = image.naturalHeight || image.height || 0;
-        const r = containFit(srcW, srcH, CARD_W, CARD_H);
-        drawBlurBackdrop(ctx, image);
+        const inset = trimInset(srcW, srcH);
+        const trimW = Math.max(1, srcW - inset * 2);
+        const trimH = Math.max(1, srcH - inset * 2);
+        const r = containFit(trimW, trimH, CARD_W, CARD_H);
+        drawBlurBackdrop(ctx, image, inset);
         if (srcW > 0 && srcH > 0) {
-            ctx.drawImage(image, 0, 0, srcW, srcH, r.dx, r.dy, r.dw, r.dh);
+            ctx.drawImage(image, inset, inset, trimW, trimH, r.dx, r.dy, r.dw, r.dh);
         }
         return r;
     }

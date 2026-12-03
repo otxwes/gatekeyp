@@ -155,6 +155,21 @@ def _build_expected() -> dict:
             {"src": [1600, 2400], "want": list(card_ref.backdrop_crop(1600, 2400))},
             {"src": [600, 600], "want": list(card_ref.backdrop_crop(600, 600))},
             {"src": [123, 47], "want": list(card_ref.backdrop_crop(123, 47))},
+            # Trimmed source: the same cover-crop, offset into the image.
+            {
+                "src": [400, 600],
+                "inset": 4,
+                "want": list(card_ref.backdrop_crop(400, 600, 4)),
+            },
+        ],
+        "trimInset": [
+            {"src": [1414, 2000], "want": card_ref.trim_inset(1414, 2000)},
+            {"src": [400, 600], "want": card_ref.trim_inset(400, 600)},
+            {"src": [200, 300], "want": card_ref.trim_inset(200, 300)},
+            {"src": [250, 250], "want": card_ref.trim_inset(250, 250)},
+            {"src": [100, 100], "want": card_ref.trim_inset(100, 100)},
+            {"src": [2, 2], "want": card_ref.trim_inset(2, 2)},
+            {"src": [1, 100], "want": card_ref.trim_inset(1, 100)},
         ],
     }
 
@@ -189,7 +204,7 @@ def main() -> int:
     )
     card_hooked = (
         "    return { render, download, safeFileName, renderCover, coverFit, containFit, "
-        "loadCoverImage, __test: { coverFit, containFit, backdropCrop } };"
+        "loadCoverImage, __test: { coverFit, containFit, backdropCrop, trimInset } };"
     )
     card_src = _CARD_JS.read_text(encoding="utf-8")
     if card_target not in card_src:

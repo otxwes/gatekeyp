@@ -254,15 +254,29 @@ def test_backdrop_crop_covers_card(src_w, src_h) -> None:
 
 def test_invite_card_full_bleed_blurs_letterbox_without_outline() -> None:
     """The full-card path fills the letterbox with the blurred cover-extend
-    backdrop and no longer strokes a hairline outline around the art."""
+    backdrop, trims the source edge, and never strokes an outline around the
+    art."""
     js = (_WEB / "invite_card.js").read_text(encoding="utf-8")
     body = re.search(r"function drawImageFullCard\(ctx, image\) \{.*?\n    \}", js, re.DOTALL)
     assert body, "drawImageFullCard not found in invite_card.js"
-    assert "drawBlurBackdrop(ctx, image);" in body.group(0)
+    assert "drawBlurBackdrop(ctx, image, inset);" in body.group(0)
     assert "strokeRect" not in body.group(0), "no outline may be drawn around the art"
-    assert "containFit(srcW, srcH, CARD_W, CARD_H)" in body.group(0)
+    assert "trimInset(srcW, srcH)" in body.group(0)
+    assert "containFit(trimW, trimH, CARD_W, CARD_H)" in body.group(0)
     assert "function backdropCrop(" in js
     assert "function drawBlurBackdrop(" in js
+
+
+def test_trim_inset_strips_a_thin_flyer_border() -> None:
+    """~1% of the shorter side, at least 1px, nothing for images too small to
+    have an interior; halves round up like JS Math.round."""
+    assert card_ref.trim_inset(1414, 2000) == 14
+    assert card_ref.trim_inset(400, 600) == 4
+    assert card_ref.trim_inset(200, 300) == 2
+    assert card_ref.trim_inset(250, 250) == 3  # Math.round, not banker's rounding
+    assert card_ref.trim_inset(100, 100) == 1
+    assert card_ref.trim_inset(2, 2) == 0
+    assert card_ref.trim_inset(1, 100) == 0
 
 
 def test_invite_card_photo_cards_skip_paper_ornaments_but_keep_the_stamp() -> None:
