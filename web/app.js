@@ -2171,8 +2171,8 @@ async function wsRsvps(main) {
                 } else {
                     if (!q.options || q.options.length < 2) {
                         q.options = [
-                            { id: newId("o_"), label: "" },
-                            { id: newId("o_"), label: "" },
+                            { id: newId("o"), label: "" },
+                            { id: newId("o"), label: "" },
                         ];
                     }
                     fields =
@@ -2224,8 +2224,8 @@ async function wsRsvps(main) {
             q.correct = "";
             if (q.type === "choice" && (!q.options || q.options.length < 2)) {
                 q.options = [
-                    { id: newId("o_"), label: "" },
-                    { id: newId("o_"), label: "" },
+                    { id: newId("o"), label: "" },
+                    { id: newId("o"), label: "" },
                 ];
             }
             renderKnockQuestions();
@@ -2244,7 +2244,7 @@ async function wsRsvps(main) {
             readKnockCard(card, q);
             if (event.target.closest("[data-knock-add-option]")) {
                 if (q.options.length < 10) {
-                    q.options.push({ id: newId("o_"), label: "" });
+                    q.options.push({ id: newId("o"), label: "" });
                     renderKnockQuestions();
                 }
             } else if (event.target.closest("[data-knock-remove-option]")) {
@@ -2768,10 +2768,11 @@ function renderKnockScreen(root, segment, eventId, view) {
                 return `<fieldset class="field knock-q"><legend>${esc(q.prompt)}</legend>${opts}</fieldset>`;
             }
             const inputType = q.type === "passphrase" ? "password" : "text";
+            const inputClass = q.type === "passphrase" ? "knock-passphrase" : "knock-answer";
             return (
                 `<div class="field knock-q">` +
                 `<label for="knock-q-${qid}">${esc(q.prompt)}</label>` +
-                `<input type="${inputType}" id="knock-q-${qid}" name="${qid}" maxlength="128" autocomplete="off" required>` +
+                `<input class="${inputClass}" type="${inputType}" id="knock-q-${qid}" name="${qid}" maxlength="128" autocomplete="off" required>` +
                 `</div>`
             );
         })

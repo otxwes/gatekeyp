@@ -63,6 +63,11 @@ gatekeyp is designed to help communities organize events while prioritizing:
     the card
   - Door invite decode: drop a card PNG or paste the `gkp:` key line; decode
     is local, with honest rejection + share guidance when a card can't be read
+  - RSVP knock: organizers can gate the RSVP funnel with 1–5 insider
+    questions (short answer, passphrase, or single-choice); the share link
+    opens a minimal knock screen and the event page/form reveal only after a
+    short-lived unlock token. Legacy passphrase events keep their old flow
+    until saved in the new builder
   - Keys held only in the session tab (sessionStorage); no third-party tracking or analytics
 
 ## Project Structure

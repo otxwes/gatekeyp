@@ -115,31 +115,53 @@ def test_queue_row_shows_attendee_message(organizer_context, attendee_context, s
 
 
 def test_gate_settings_passphrase_round_trip(organizer_context, attendee_context, server):
-    """D7: require a passphrase, see the funnel enforce it, then remove it."""
+    """D7: a passphrase question gates the funnel, then removing it reopens."""
     organizer = OrganizerPage(organizer_context.new_page(), server.base_url)
     handle = organizer.create_event("Password Parlor", "Knock twice.")
     organizer.tab("board")
     organizer.tab("rsvps")
-    organizer.page.locator("#rsvp-pass-on").check()
-    organizer.page.fill("#rsvp-pass", "sesame")
-    organizer.page.click("#rsvp-settings-btn")
+    organizer.page.click("#rsvp-knock-add")
+    card = organizer.page.locator(".knock-q").nth(0)
+    card.locator(".knock-type").select_option("passphrase")
+    card = organizer.page.locator(".knock-q").nth(0)
+    card.locator(".knock-prompt").fill("Passphrase")
+    card.locator(".knock-passphrase").fill("sesame")
+    with organizer.page.expect_response(
+        lambda r: r.url.endswith("/rsvp/settings") and r.request.method == "POST"
+    ) as info:
+        organizer.page.click("#rsvp-settings-btn")
+    assert info.value.ok
     expect(organizer.page.locator(".toast", has_text="RSVP gate updated.")).to_be_visible()
+    organizer.page.wait_for_timeout(400)
     funnel = organizer.page.locator(".keycode-full .keycode").inner_text().strip()
 
     attendee = AttendeePage(attendee_context.new_page(), server.base_url)
     attendee.watcher.allow_http = (400,)  # a wrong passphrase is a 400 by design
-    attendee.rsvp(funnel, name="Wrong Knock", passphrase="antlers", expect_success=False)
-    attendee.expect_rsvp_note("assphrase")
-    attendee.rsvp(funnel, name="Right Knock", passphrase="sesame")
+    attendee.page.goto(funnel)
+    attendee.page.reload()
+    attendee.page.locator("#knock-form").wait_for(state="visible")
+    attendee.page.locator("#knock-form .knock-passphrase").fill("antlers")
+    attendee.page.click("#knock-btn")
+    expect(attendee.page.locator("#knock-note")).to_contain_text("not the knock")
+    attendee.page.locator("#knock-form .knock-passphrase").fill("sesame")
+    attendee.page.click("#knock-btn")
+    attendee.page.locator("#rsvp-form").wait_for(state="visible")
+    attendee.page.fill("#rsvp-name", "Right Knock")
+    attendee.page.click("#rsvp-form button[type=submit]")
+    attendee.page.locator("#card-preview").wait_for(state="visible", timeout=15_000)
     attendee.rsvp_key()  # key arrives via POST response, not rendered text
     expect(attendee.page.locator("#rsvp-views .kc-value")).to_have_count(0)
     expect(attendee.page.locator("#rsvp-views #rsvp-copy")).to_have_count(0)
-    # Untick + save removes the gate again.
+    # Removing the question + saving opens the funnel again.
     organizer.open_workspace(handle)
     organizer.tab("board")
     organizer.tab("rsvps")
-    organizer.page.locator("#rsvp-pass-on").uncheck()
-    organizer.page.click("#rsvp-settings-btn")
+    organizer.page.locator(".knock-q [data-knock-remove]").click()
+    with organizer.page.expect_response(
+        lambda r: r.url.endswith("/rsvp/settings") and r.request.method == "POST"
+    ) as info:
+        organizer.page.click("#rsvp-settings-btn")
+    assert info.value.ok
     expect(organizer.page.locator(".toast", has_text="RSVP gate updated.")).to_be_visible()
     attendee.rsvp(f"{server.base_url}/#/rsvp/{handle.event_id}", name="No Gate Needed")
     organizer.watcher.expect_clean()
