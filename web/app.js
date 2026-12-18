@@ -102,7 +102,7 @@ function loadSession() {
  * API client
  * ------------------------------------------------------------------ */
 async function api(path, options = {}) {
-    const req = { method: options.method || "GET", headers: {} };
+    const req = { method: options.method || "GET", headers: { ...(options.headers || {}) } };
     if (options.body !== undefined) {
         req.headers["Content-Type"] = "application/json";
         req.body = JSON.stringify(options.body);
@@ -132,6 +132,48 @@ function qs(params) {
         .filter(([, v]) => v !== undefined && v !== null && v !== "")
         .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
     return parts.length ? `?${parts.join("&")}` : "";
+}
+
+/** Append one query parameter to a URL (keeps any existing query string). */
+function withQuery(url, name, value) {
+    if (!url || !value) return url;
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
+}
+
+/* Knock unlock tokens live only in this tab (sessionStorage + memory fallback). */
+const KNOCK_TOKEN_PREFIX = "gkp_knock_";
+const knockTokenMemory = new Map();
+
+function readKnockToken(segment) {
+    if (!segment) return "";
+    try {
+        const stored = sessionStorage.getItem(KNOCK_TOKEN_PREFIX + segment);
+        if (stored) return stored;
+    } catch {
+        /* sessionStorage unavailable — use memory only */
+    }
+    return knockTokenMemory.get(segment) || "";
+}
+
+function storeKnockToken(segment, token) {
+    if (!segment || !token) return;
+    knockTokenMemory.set(segment, token);
+    try {
+        sessionStorage.setItem(KNOCK_TOKEN_PREFIX + segment, token);
+    } catch {
+        /* memory only */
+    }
+}
+
+function clearKnockToken(segment) {
+    if (!segment) return;
+    knockTokenMemory.delete(segment);
+    try {
+        sessionStorage.removeItem(KNOCK_TOKEN_PREFIX + segment);
+    } catch {
+        /* memory only */
+    }
 }
 
 /** Upload one media file to an event and return the asset metadata. */
@@ -1312,10 +1354,13 @@ function openCardCoverModal(card) {
     // the picker, so they only need their initial cover loaded.
     const resolveFlyer = async () => {
         if (!org || !org.organizerKey) {
-            const pubUrl = card.flyerAssetId
+            let pubUrl = card.flyerAssetId
                 ? `/api/events/${encodeURIComponent(card.eventId)}/rsvp/flyer`
                 : null;
             if (!pubUrl) return;
+            const token = readKnockToken(parseRsvpHash());
+            if (token) pubUrl = withQuery(pubUrl, "knock", token);
+            else if (card.accessKey) pubUrl = withQuery(pubUrl, "key", card.accessKey);
             try {
                 flyer = { image: await window.gkpInviteCard.loadCoverImage({ type: "image", src: pubUrl }), url: pubUrl };
             } catch {
@@ -2414,26 +2459,35 @@ async function renderRsvp() {
     }
     root.innerHTML = emptyState("Loading…");
     try {
+        const token = readKnockToken(eventId);
+        const viewHeaders = token ? { headers: { "X-Knock-Token": token } } : {};
         // The share segment is a human-readable slug (never "event_...");
         // links that still carry a raw event id go straight to the id route
         // so we don't fire a 404 probe that trips console watchers.
         let view;
         let resolvedEventId = eventId;
         if (/^event_/.test(eventId)) {
-            view = await api(`/api/events/${encodeURIComponent(eventId)}/rsvp/view`);
+            view = await api(`/api/events/${encodeURIComponent(eventId)}/rsvp/view`, viewHeaders);
         } else {
             try {
-                view = await api(`/api/events/by-slug/${encodeURIComponent(eventId)}/rsvp/view`);
+                view = await api(`/api/events/by-slug/${encodeURIComponent(eventId)}/rsvp/view`, viewHeaders);
                 if (view && view.event && view.event.id) resolvedEventId = view.event.id;
             } catch {
-                view = await api(`/api/events/${encodeURIComponent(eventId)}/rsvp/view`);
+                view = await api(`/api/events/${encodeURIComponent(eventId)}/rsvp/view`, viewHeaders);
             }
         }
         if (view.status === "ended") {
             root.innerHTML = emptyState("Event ended", "All data for this event was wiped at the end of its life.");
             return;
         }
+        if (view.locked) {
+            clearKnockToken(eventId);
+            renderKnockScreen(root, eventId, resolvedEventId, view);
+            return;
+        }
         const event = (view && view.event) || {};
+        let flyerUrl = `/api/events/${encodeURIComponent(resolvedEventId)}/rsvp/flyer`;
+        if (view.knock_required && token) flyerUrl = withQuery(flyerUrl, "knock", token);
         root.innerHTML =
             `<header class="ep-head">` +
             `<p class="eyebrow ep-eyebrow">RSVP</p>` +
@@ -2441,7 +2495,7 @@ async function renderRsvp() {
             (event.organizer_name ? `<p class="ep-organizer">organized by ${esc(event.organizer_name)}</p>` : "") +
             `<p class="ep-lede">${esc(event.description || "")}</p>` +
             (event.flyer_asset_id
-                ? `<img class="event-flyer" src="/api/events/${encodeURIComponent(resolvedEventId)}/rsvp/flyer" alt="Event flyer" loading="lazy" referrerpolicy="no-referrer">`
+                ? `<img class="event-flyer" src="${flyerUrl}" alt="Event flyer" loading="lazy" referrerpolicy="no-referrer">`
                 : "") +
             `</header>` +
             `<form id="rsvp-form" class="card form-card" autocomplete="off">` +
@@ -2475,14 +2529,88 @@ async function renderRsvp() {
             `<p id="rsvp-note" class="form-note" role="status" aria-live="polite"></p>` +
             `<button type="submit" class="btn btn-primary btn-block" id="rsvp-btn">Request invite</button>` +
             `</form>`;
-        bindRsvpForm(resolvedEventId, event, Boolean(view.passphrase_required));
+        bindRsvpForm(
+            resolvedEventId,
+            event,
+            Boolean(view.passphrase_required),
+            view.knock_required ? token : null
+        );
     } catch (err) {
         root.innerHTML = emptyState("Could not load this event", err.message);
     }
 }
 
+/** Minimal threshold screen: event title + the organizer's knock questions. */
+function renderKnockScreen(root, segment, eventId, view) {
+    const event = (view && view.event) || {};
+    const questions = (view && view.knock && view.knock.questions) || [];
+    const fields = questions
+        .map((q) => {
+            const qid = esc(q.id);
+            if (q.type === "choice") {
+                const opts = (q.options || [])
+                    .map(
+                        (opt) =>
+                            `<label class="check-wrap">` +
+                            `<input type="radio" name="${qid}" value="${esc(opt.id)}" required>` +
+                            `<span>${esc(opt.label)}</span>` +
+                            `</label>`
+                    )
+                    .join("");
+                return `<fieldset class="field knock-q"><legend>${esc(q.prompt)}</legend>${opts}</fieldset>`;
+            }
+            const inputType = q.type === "passphrase" ? "password" : "text";
+            return (
+                `<div class="field knock-q">` +
+                `<label for="knock-q-${qid}">${esc(q.prompt)}</label>` +
+                `<input type="${inputType}" id="knock-q-${qid}" name="${qid}" maxlength="128" autocomplete="off" required>` +
+                `</div>`
+            );
+        })
+        .join("");
+    root.innerHTML =
+        `<header class="ep-head">` +
+        `<p class="eyebrow ep-eyebrow">Knock</p>` +
+        `<h2 class="ep-title">${esc(event.title || "Untitled event")}</h2>` +
+        `</header>` +
+        `<form id="knock-form" class="card form-card" autocomplete="off">` +
+        fields +
+        `<p id="knock-note" class="form-note" role="status" aria-live="polite"></p>` +
+        `<button type="submit" class="btn btn-primary btn-block" id="knock-btn">Knock</button>` +
+        `</form>`;
+    const form = $("#knock-form");
+    const noteEl = $("#knock-note");
+    const btn = $("#knock-btn");
+    form.addEventListener("submit", async (submitEvent) => {
+        submitEvent.preventDefault();
+        note(noteEl, "");
+        const answers = {};
+        for (const q of questions) {
+            if (q.type === "choice") {
+                const picked = form.querySelector(`input[name="${CSS.escape(q.id)}"]:checked`);
+                if (picked) answers[q.id] = picked.value;
+            } else {
+                const input = form.querySelector(`#knock-q-${CSS.escape(q.id)}`);
+                if (input) answers[q.id] = input.value;
+            }
+        }
+        btnBusy(btn, true, "Knocking…");
+        try {
+            const result = await api(`/api/events/${encodeURIComponent(eventId)}/rsvp/knock`, {
+                method: "POST",
+                body: { answers },
+            });
+            storeKnockToken(segment, result.knock_token);
+            await renderRsvp();
+        } catch (err) {
+            note(noteEl, err.message, "error");
+            btnBusy(btn, false);
+        }
+    });
+}
 
-function bindRsvpForm(eventId, event, passphraseRequired) {
+
+function bindRsvpForm(eventId, event, passphraseRequired, knockToken) {
     const form = $("#rsvp-form");
     if (!form) return;
     const noteEl = $("#rsvp-note");
@@ -2509,10 +2637,11 @@ function bindRsvpForm(eventId, event, passphraseRequired) {
                     contact: getField(form, "contact") || null,
                     message: getField(form, "message") || null,
                     passphrase: passphrase || null,
+                    knock_token: knockToken || null,
                     website: getField(form, "website") || null,
                 },
             });
-            showRsvpResult(eventId, event, result);
+            showRsvpResult(eventId, event, result, knockToken);
         } catch (err) {
             note(noteEl, err.message, "error");
         } finally {
@@ -2524,7 +2653,7 @@ function bindRsvpForm(eventId, event, passphraseRequired) {
 
 /** The one-time RSVP result: the pre-minted key's only artifact is the invite
  *  card — the raw key text is never displayed. */
-function showRsvpResult(eventId, event, result) {
+function showRsvpResult(eventId, event, result, knockToken) {
     const root = $("#rsvp-views");
     if (!root) return;
     const key = (result && result.access_key) || "";
@@ -2551,6 +2680,10 @@ function showRsvpResult(eventId, event, result) {
     // hop. Attendees never get a cover picker. The submission response carries
     // the style at submit time, so a funnel page opened before an organizer
     // edit still gets the new look.
+    let cover = coverFromCardStyle(result.card_style || event.card_style, eventId);
+    if (cover.url && knockToken) {
+        cover = { ...cover, url: withQuery(cover.url, "knock", knockToken) };
+    }
     openCardCoverModal({
         eventId,
         title: event.title,
@@ -2558,7 +2691,7 @@ function showRsvpResult(eventId, event, result) {
         fresh: true,
         fileName: result.display_name || "",
         flyerAssetId: event.flyer_asset_id || null,
-        cover: coverFromCardStyle(result.card_style || event.card_style, eventId),
+        cover,
         lockedCover: true,
     });
     const unlock = $("#rsvp-unlock");

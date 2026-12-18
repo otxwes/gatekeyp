@@ -1861,3 +1861,42 @@ p {
 .ws-map-toggle input {
     accent-color: var(--accent);
 }
+
+/* RSVP knock screen + organizer builder */
+fieldset.knock-q {
+    border: 0;
+    padding: 0;
+    margin: 0 0 var(--space-4, 1rem);
+}
+
+fieldset.knock-q legend {
+    font-weight: 600;
+    margin-bottom: var(--space-2, 0.5rem);
+    padding: 0;
+}
+
+.knock-q .check-wrap {
+    margin: var(--space-1, 0.25rem) 0;
+}
+
+.knock-q-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2, 0.5rem);
+    margin-bottom: var(--space-2, 0.5rem);
+}
+
+.knock-q-head .knock-type {
+    flex: 1;
+}
+
+.knock-option {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2, 0.5rem);
+    margin-bottom: var(--space-2, 0.5rem);
+}
+
+.knock-option .knock-option-label {
+    flex: 1;
+}
