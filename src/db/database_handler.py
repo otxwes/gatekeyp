@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _KEY_RSVP_MIN_COLS = 7  # keys.rsvp_id lives at column index 7
 _EVENT_RPH_MIN_COLS = 8  # events.rsvp_passphrase_hash lives at column index 8
 _EVENT_RAA_MIN_COLS = 9  # events.rsvp_auto_approve lives at column index 9
+_EVENT_KNOCK_MIN_COLS = 23  # events.rsvp_knock lives at column index 23
 _EVENT_FLYER_MIN_COLS = 10  # events.flyer_asset_id lives at column index 10
 _EVENT_SLUG_MIN_COLS = 11  # events.slug lives at column index 11
 _EVENT_ORGANIZER_NAME_MIN_COLS = 12  # events.organizer_name lives at column index 12
@@ -167,7 +168,8 @@ class DatabaseHandler:
                 location_visible INTEGER NOT NULL DEFAULT 1,
                 date_visible INTEGER NOT NULL DEFAULT 1,
                 time_visible INTEGER NOT NULL DEFAULT 1,
-                card_style TEXT
+                card_style TEXT,
+                rsvp_knock TEXT
             )
         """)
         self.cursor.execute("""
@@ -291,6 +293,9 @@ class DatabaseHandler:
 
         # Organizer-chosen invite-card style (JSON; NULL = classic paper card).
         self._ensure_column("events", "card_style", "TEXT")
+
+        # Organizer-configured RSVP knock (encrypted JSON; NULL = no knock).
+        self._ensure_column("events", "rsvp_knock", "TEXT")
 
         # Phase B: RSVP requests link back to their pre-minted access keys
         self._ensure_column("keys", "rsvp_id", "TEXT")
@@ -526,6 +531,24 @@ class DatabaseHandler:
     # Events
     # ------------------------------------------------------------------
 
+    def _parse_rsvp_knock(self, raw_knock: str | None, event_id: str) -> dict | None:
+        """Decrypt and parse the event's RSVP knock JSON; malformed fails safe."""
+        if not raw_knock:
+            return None
+        try:
+            decrypted_knock = self._decrypt(raw_knock)
+        except (ValueError, TypeError) as err:
+            message = f"Failed to decrypt rsvp_knock for event {event_id}"
+            raise DecryptionError(message) from err
+        try:
+            parsed_knock = json.loads(decrypted_knock)
+        except (ValueError, TypeError):
+            parsed_knock = None
+        if isinstance(parsed_knock, dict):
+            return parsed_knock
+        logger.warning("Malformed rsvp_knock for event %s", event_id)
+        return None
+
     def get_event(self, event_id: str) -> dict | None:
         """Retrieve an event, decrypting location_data if present."""
         self.cursor.execute("SELECT * FROM events WHERE event_id = ?", (event_id,))
@@ -538,6 +561,9 @@ class DatabaseHandler:
                 except (ValueError, TypeError) as err:
                     message = f"Failed to decrypt location_data for event {event_id}"
                     raise DecryptionError(message) from err
+
+            raw_knock = result[23] if len(result) > _EVENT_KNOCK_MIN_COLS else None
+            knock_config = self._parse_rsvp_knock(raw_knock, event_id)
 
             location_geo = result[13] if len(result) > _EVENT_LOCATION_GEO_MIN_COLS else None
             location_lat = None
@@ -592,6 +618,7 @@ class DatabaseHandler:
                     bool(result[21]) if len(result) > _EVENT_TIME_VIS_MIN_COLS else True
                 ),
                 "card_style": (result[22] if len(result) > _EVENT_CARD_STYLE_MIN_COLS else None),
+                "rsvp_knock": knock_config,
             }
         return None
 
@@ -733,6 +760,15 @@ class DatabaseHandler:
         self.cursor.execute(
             "UPDATE events SET card_style = ? WHERE event_id = ?",
             (style_json, event_id),
+        )
+        self.connection.commit()
+
+    def set_rsvp_knock(self, event_id: str, config: dict | None) -> None:
+        """Store the encrypted RSVP knock config (None clears it)."""
+        value = None if config is None else self._encrypt(json.dumps(config, separators=(",", ":")))
+        self.cursor.execute(
+            "UPDATE events SET rsvp_knock = ? WHERE event_id = ?",
+            (value, event_id),
         )
         self.connection.commit()
 

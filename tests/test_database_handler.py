@@ -64,6 +64,41 @@ class TestDatabaseHandler(unittest.TestCase):
         self.db.set_rsvp_card_style("event_style", style)
         self.assertEqual(self.db.get_event("event_style")["card_style"], style)
 
+    def test_rsvp_knock_roundtrips_encrypted(self):
+        """The knock config is encrypted at rest and round-trips as a dict."""
+        self.db.add_event("event_knock", "title", "description", "organizer_id")
+        config = {
+            "version": 1,
+            "knock_id": "k_x",
+            "questions": [
+                {
+                    "id": "q_x",
+                    "type": "passphrase",
+                    "prompt": "Word",
+                    "answer": "$argon2id$secret",
+                }
+            ],
+        }
+        self.db.set_rsvp_knock("event_knock", config)
+        raw = self.db.cursor.execute(
+            "SELECT rsvp_knock FROM events WHERE event_id = 'event_knock'"
+        ).fetchone()[0]
+        self.assertNotIn("Word", raw)
+        self.assertNotIn("argon2", raw)
+        self.assertEqual(self.db.get_event("event_knock")["rsvp_knock"], config)
+        self.db.set_rsvp_knock("event_knock", None)
+        self.assertIsNone(self.db.get_event("event_knock")["rsvp_knock"])
+
+    def test_malformed_rsvp_knock_fails_safe_to_none(self):
+        """Corrupt JSON in the column reads as no knock instead of raising."""
+        self.db.add_event("event_bad_knock", "title", "description", "organizer_id")
+        corrupt = self.db._encrypt("not json")
+        self.db.cursor.execute(
+            "UPDATE events SET rsvp_knock = ? WHERE event_id = 'event_bad_knock'", (corrupt,)
+        )
+        self.db.connection.commit()
+        self.assertIsNone(self.db.get_event("event_bad_knock")["rsvp_knock"])
+
     def test_get_media_asset_meta_omits_blob(self):
         """Metadata reads never decrypt or return the stored bytes."""
         self.db.add_media_asset(
@@ -439,7 +474,9 @@ class TestScheduleFieldMigration(unittest.TestCase):
             ):
                 self.assertIn(col, cols)
 
+            self.assertIn("rsvp_knock", cols)
             event = db.get_event("legacy")
+            self.assertIsNone(event["rsvp_knock"])
             self.assertIsNone(event["event_date"])
             self.assertIsNone(event["event_time"])
             self.assertEqual(event["event_timezone"], "")
