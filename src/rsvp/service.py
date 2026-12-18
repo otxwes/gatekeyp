@@ -15,7 +15,6 @@ remains.
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import secrets
@@ -23,11 +22,21 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-from argon2 import PasswordHasher
-from argon2.exceptions import VerificationError
-
 from src.core.event_lifecycle import DEFAULT_ACCESS_KEY_DAYS
 from src.core.key_manager import InvalidKeyFormatError
+from src.rsvp.knock import (
+    KnockValidationError,
+    build_knock_config,
+    builder_knock,
+    hash_secret,
+    issue_knock_token,
+    organizer_questions,
+    public_questions,
+    secret_matches,
+    stored_knock,
+    verify_answers,
+    verify_knock_token,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -89,34 +98,9 @@ def _parse_card_style(raw: str | None) -> dict:
     return {"type": CARD_STYLE_NONE}
 
 
-# RSVP passphrases are human-chosen, low-entropy secrets, so they must NOT use
-# the fast keyed HMAC (which would leave them open to offline brute-force).
-# Hash them with Argon2id at the OWASP/RFC 9106 low-memory parameters
-# (m=19 MiB, t=2, p=1). Machine-generated access keys stay on fast HMAC —
-# high-entropy material needs no memory-hard KDF.
-_rsvp_argon2 = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
-
-
-def _hash_rsvp_passphrase(passphrase: str) -> str:
-    """Argon2id-hash an RSVP passphrase for storage."""
-    return _rsvp_argon2.hash(passphrase)
-
-
-def _passphrase_matches(key_manager: KeyManager, given: str, stored_hash: str) -> bool:
-    """Verify a passphrase against its stored hash.
-
-    Argon2id hashes are recognized by their ``$argon2`` prefix. Rows written
-    before argon2 adoption stored a fast keyed HMAC; we keep accepting those
-    (via :meth:`key_manager.hash_key`) so existing databases keep working
-    until an organizer re-sets the passphrase. Verification failure always
-    denies, even for a tampered hash (fail-closed).
-    """
-    if stored_hash.startswith("$argon2"):
-        try:
-            return _rsvp_argon2.verify(stored_hash, given)
-        except VerificationError:
-            return False
-    return hmac.compare_digest(key_manager.hash_key(given), stored_hash)
+# RSVP passphrases and knock answers are human-chosen, low-entropy secrets:
+# they are Argon2id-hashed in src.rsvp.knock (never the fast keyed HMAC).
+# Machine-generated access keys stay on fast HMAC.
 
 
 class RsvpValidationError(ValueError):
@@ -180,12 +164,16 @@ class RsvpService:
         lifecycle: EventLifecycleManager,
         rate_limiter: RsvpRateLimiter | None = None,
         clock: Callable[[], datetime] | None = None,
+        knock_rate_limiter: RsvpRateLimiter | None = None,
     ) -> None:
-        """Wire the shared services; the rate limiter and clock are injectable."""
+        """Wire the shared services; the rate limiters and clock are injectable."""
         self.db = db
         self.key_manager = key_manager
         self.lifecycle = lifecycle
         self.rate_limiter = rate_limiter or RsvpRateLimiter()
+        self.knock_rate_limiter = knock_rate_limiter or RsvpRateLimiter(
+            max_requests=10, window_seconds=600.0
+        )
         self._clock = clock or (lambda: datetime.now(UTC))
 
     # -- Validation ------------------------------------------------------
@@ -226,7 +214,7 @@ class RsvpService:
         if not given:
             message = "This event requires an RSVP passphrase"
             raise RsvpValidationError(message)
-        if not _passphrase_matches(self.key_manager, given, stored_hash):
+        if not secret_matches(self.key_manager, given, stored_hash):
             message = "That RSVP passphrase is not correct"
             raise RsvpValidationError(message)
 
@@ -262,6 +250,65 @@ class RsvpService:
             raise RsvpValidationError(message)
         return validation
 
+    def verify_knock(self, event_id: str, answers: dict[str, str]) -> dict:
+        """Verify the attendee's answers and return a short-lived unlock token."""
+        event = self._verify_event(event_id)
+        knock = stored_knock(event)
+        if knock is None:
+            message = "This event has no knock"
+            raise RsvpValidationError(message)
+        try:
+            matched = verify_answers(knock, answers, self.key_manager)
+        except KnockValidationError:
+            matched = False
+        if not matched:
+            message = "That's not the knock."
+            raise RsvpValidationError(message)
+        token, expires_at = issue_knock_token(
+            event_id,
+            knock["knock_id"],
+            secret=self.key_manager.hmac_secret,
+            now=self._clock(),
+        )
+        return {"knock_token": token, "expires_at": expires_at}
+
+    def key_grants_event(self, key: str | None, event_id: str) -> bool:
+        """Whether a key is valid and grants access to this event."""
+        if not isinstance(key, str):
+            return False
+        try:
+            validation = self.key_manager.validate_key(key)
+        except InvalidKeyFormatError:
+            return False
+        if validation["status"] != "valid":
+            return False
+        content_ids = self.db.get_content_ids_for_key(validation["hash"])
+        return any(content["content_id"] == event_id for content in content_ids)
+
+    def authorize_public_asset(
+        self,
+        event_id: str,
+        *,
+        knock_token: str | None = None,
+        key: str | None = None,
+    ) -> tuple[dict, bool]:
+        """Resolve a public asset's event; gate it when a stored knock exists."""
+        event = self._verify_event(event_id)
+        knock = stored_knock(event)
+        if knock is None:
+            return event, False
+        token_ok = verify_knock_token(
+            knock_token,
+            event_id,
+            knock["knock_id"],
+            secret=self.key_manager.hmac_secret,
+            now=self._clock(),
+        )
+        if not token_ok and not self.key_grants_event(key, event_id):
+            message = "Answer the knock first"
+            raise RsvpValidationError(message)
+        return event, True
+
     # -- Submission ------------------------------------------------------
 
     def submit_rsvp(
@@ -272,6 +319,7 @@ class RsvpService:
         contact: str | None = None,
         passphrase: str | None = None,
         message: str | None = None,
+        knock_token: str | None = None,
     ) -> dict:
         """
         Record an RSVP and pre-mint its access key.
@@ -293,7 +341,19 @@ class RsvpService:
             raise RsvpValidationError(message)
         clean_contact = self._validate_text(contact, "contact", MAX_CONTACT_LENGTH)
         clean_message = self._validate_text(message, "message", MAX_MESSAGE_LENGTH)
-        self._check_passphrase(event, passphrase)
+        stored = stored_knock(event)
+        if stored is not None:
+            if not verify_knock_token(
+                knock_token,
+                event_id,
+                stored["knock_id"],
+                secret=self.key_manager.hmac_secret,
+                now=self._clock(),
+            ):
+                message = "Answer the knock first"
+                raise RsvpValidationError(message)
+        else:
+            self._check_passphrase(event, passphrase)
 
         approved_count = 0
         pending_count = 0
@@ -425,12 +485,26 @@ class RsvpService:
         """Return the event's RSVP gate settings (organizer-gated)."""
         self._verify_organizer(organizer_key, event_id)
         event = self.db.get_event(event_id)
+        builder = builder_knock(event) if event else None
         return {
             "passphrase_required": bool(event and event.get("rsvp_passphrase_hash")),
             "auto_approve": event.get("rsvp_auto_approve") if event else None,
             "card_style": (self._public_card_style(event) if event else {"type": CARD_STYLE_NONE}),
             "flyer_asset_id": event.get("flyer_asset_id") if event else None,
+            "knock_required": bool(event and stored_knock(event) is not None),
+            "knock": {"questions": organizer_questions(builder) if builder else []},
         }
+
+    def _validate_auto_approve(self, auto_approve: int | None) -> int | None:
+        if auto_approve is None:
+            return None
+        if not isinstance(auto_approve, int) or isinstance(auto_approve, bool):
+            message = "auto_approve must be an integer or null"
+            raise RsvpValidationError(message)
+        if not 0 <= auto_approve <= MAX_AUTO_APPROVE:
+            message = f"auto_approve must be between 0 and {MAX_AUTO_APPROVE}"
+            raise RsvpValidationError(message)
+        return auto_approve
 
     def update_rsvp_settings(
         self,
@@ -439,37 +513,54 @@ class RsvpService:
         *,
         passphrase: str | None = None,
         auto_approve: int | None = None,
+        knock: list[dict] | None = None,
     ) -> dict:
         """
         Set the event's RSVP gate (organizer-gated).
 
-        ``passphrase``: empty/None clears the gate; a non-empty value is stored
-        as a keyed hash only. ``auto_approve``: None disables auto-approval
-        (manual gate); an integer N keeps up to N RSVPs currently approved —
-        a submission auto-approves while approved_count < N, and denying one
-        frees the slot for the next submission.
+        ``knock`` (when provided): replaces the stored knock config; ``[]``
+        clears it; legacy passphrase hashes are migrated into the new config
+        and cleared. ``passphrase`` (when ``knock`` is omitted): legacy
+        passphrase path, unchanged. ``auto_approve``: None disables
+        auto-approval (manual gate); an integer N keeps up to N RSVPs
+        currently approved.
 
         Raises:
             RsvpValidationError: On bad input or an unauthorized key.
         """
         self._verify_organizer(organizer_key, event_id)
+        event = self.db.get_event(event_id)
+        dial = self._validate_auto_approve(auto_approve)
+        if knock is not None:
+            try:
+                config = build_knock_config(
+                    knock,
+                    existing=stored_knock(event) if event else None,
+                    legacy_passphrase_hash=event.get("rsvp_passphrase_hash") if event else None,
+                    key_manager=self.key_manager,
+                )
+            except KnockValidationError as err:
+                raise RsvpValidationError(str(err)) from err
+            self.db.set_rsvp_settings(event_id, None, dial)
+            self.db.set_rsvp_knock(event_id, config)
+            return {
+                "event_id": event_id,
+                "passphrase_required": False,
+                "auto_approve": dial,
+                "knock_required": config is not None,
+                "knock": {"questions": organizer_questions(config) if config else []},
+            }
         clean_passphrase = self._validate_text(passphrase, "passphrase", MAX_CONTACT_LENGTH)
-        passphrase_hash = _hash_rsvp_passphrase(clean_passphrase) if clean_passphrase else None
-        if auto_approve is None:
-            dial: int | None = None
-        elif not isinstance(auto_approve, int) or isinstance(auto_approve, bool):
-            message = "auto_approve must be an integer or null"
-            raise RsvpValidationError(message)
-        elif not 0 <= auto_approve <= MAX_AUTO_APPROVE:
-            message = f"auto_approve must be between 0 and {MAX_AUTO_APPROVE}"
-            raise RsvpValidationError(message)
-        else:
-            dial = auto_approve
+        passphrase_hash = hash_secret(clean_passphrase) if clean_passphrase else None
         self.db.set_rsvp_settings(event_id, passphrase_hash, dial)
+        updated = self.db.get_event(event_id)
+        builder = builder_knock(updated) if updated else None
         return {
             "event_id": event_id,
             "passphrase_required": bool(passphrase_hash),
             "auto_approve": dial,
+            "knock_required": bool(updated and stored_knock(updated) is not None),
+            "knock": {"questions": organizer_questions(builder) if builder else []},
         }
 
     def update_rsvp_card_style(  # noqa: C901 - one branch per style kind
@@ -542,18 +633,7 @@ class RsvpService:
 
     # -- Public view -------------------------------------------------------
 
-    def get_public_view(self, event_id: str) -> dict:
-        """
-        Minimal public data for the attendee RSVP page: title, description and
-        whether a passphrase is required. No keys, no RSVP list, no contacts.
-        """
-        ended = self.db.get_tombstone(event_id)
-        if ended is not None:
-            return {"status": "ended", "ended_at": ended["ended_at"]}
-        event = self.db.get_event(event_id)
-        if event is None or event.get("mode") != "standard":
-            message = f"Event not found: {event_id}"
-            raise RsvpNotFoundError(message)
+    def _public_event_summary(self, event: dict) -> dict:
         summary = {
             "id": event["id"],
             "title": event["title"],
@@ -565,19 +645,60 @@ class RsvpService:
         }
         if event.get("description_visible", True):
             summary["description"] = event["description"]
+        return summary
+
+    def get_public_view(self, event_id: str, knock_token: str | None = None) -> dict:
+        """
+        Minimal public data for the attendee RSVP page. When a stored knock
+        exists, only the event id/title and public questions are returned
+        until a valid unlock token is presented. No keys or contacts.
+        """
+        ended = self.db.get_tombstone(event_id)
+        if ended is not None:
+            return {"status": "ended", "ended_at": ended["ended_at"]}
+        event = self.db.get_event(event_id)
+        if event is None or event.get("mode") != "standard":
+            message = f"Event not found: {event_id}"
+            raise RsvpNotFoundError(message)
+        knock = stored_knock(event)
+        if knock is not None:
+            unlocked = verify_knock_token(
+                knock_token,
+                event_id,
+                knock["knock_id"],
+                secret=self.key_manager.hmac_secret,
+                now=self._clock(),
+            )
+            if unlocked:
+                return {
+                    "status": "live",
+                    "locked": False,
+                    "knock_required": True,
+                    "event": self._public_event_summary(event),
+                    "passphrase_required": False,
+                }
+            return {
+                "status": "live",
+                "locked": True,
+                "knock_required": True,
+                "event": {"id": event["id"], "title": event["title"]},
+                "knock": {"questions": public_questions(knock)},
+            }
         return {
             "status": "live",
-            "event": summary,
+            "locked": False,
+            "knock_required": False,
+            "event": self._public_event_summary(event),
             "passphrase_required": bool(event.get("rsvp_passphrase_hash")),
         }
 
-    def get_public_view_by_slug(self, slug: str) -> dict:
+    def get_public_view_by_slug(self, slug: str, knock_token: str | None = None) -> dict:
         """Resolve a human-readable share slug to an event's public view."""
         event = self.db.get_event_by_slug(slug)
         if event is None:
             message = f"Event not found: {slug}"
             raise RsvpNotFoundError(message)
-        return self.get_public_view(event["id"])
+        return self.get_public_view(event["id"], knock_token)
 
     def get_card_cover_asset(self, event_id: str) -> dict:
         """Return the event's dedicated card-cover image (public funnel route)."""

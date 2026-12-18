@@ -2,6 +2,7 @@
 
 """Tests for the RSVP funnel: service, routes, gateway gate and wipe behavior."""
 
+import json
 import os
 from datetime import UTC, datetime, timedelta
 
@@ -142,6 +143,40 @@ def _set_card_style_over_http(client: TestClient, created: dict, style: dict):
     )
     assert response.status_code == 200, response.text
     return response
+
+
+def _oid(n: int = 1) -> str:
+    """A well-formed 32-hex choice option id."""
+    return "o_" + f"{n:032x}"
+
+
+def _short_q(prompt: str = "Who invited you?", answers=None, qid: str | None = None) -> dict:
+    """A short-answer knock question payload."""
+    payload: dict = {"type": "short_answer", "prompt": prompt}
+    if qid:
+        payload["id"] = qid
+    if answers is not None:
+        payload["answers"] = answers
+    return payload
+
+
+def _choice_q(
+    prompt: str = "Which night?",
+    labels: tuple[str, ...] = ("Friday", "Sunday"),
+    correct_index: int = 0,
+    qid: str | None = None,
+) -> dict:
+    """A single-choice knock question payload with well-formed option ids."""
+    options = [{"id": _oid(i + 1), "label": label} for i, label in enumerate(labels)]
+    payload: dict = {
+        "type": "choice",
+        "prompt": prompt,
+        "options": options,
+        "correct": options[correct_index]["id"],
+    }
+    if qid:
+        payload["id"] = qid
+    return payload
 
 
 class TestSubmitRsvp:
@@ -337,6 +372,8 @@ class TestSettings:
             "auto_approve": None,
             "card_style": {"type": "none"},
             "flyer_asset_id": None,
+            "knock_required": False,
+            "knock": {"questions": []},
         }
 
     def test_passphrase_is_stored_hashed(self, rsvp, lifecycle):
@@ -1091,6 +1128,17 @@ class TestRoutes:
             "event_id": created["event_id"],
             "passphrase_required": True,
             "auto_approve": 3,
+            "knock_required": False,
+            "knock": {
+                "questions": [
+                    {
+                        "id": "passphrase",
+                        "type": "passphrase",
+                        "prompt": "Passphrase",
+                        "has_answer": True,
+                    }
+                ]
+            },
         }
         read = client.get(
             f"/api/events/{created['event_id']}/rsvp/settings",
@@ -1102,6 +1150,17 @@ class TestRoutes:
             "auto_approve": 3,
             "card_style": {"type": "none"},
             "flyer_asset_id": None,
+            "knock_required": False,
+            "knock": {
+                "questions": [
+                    {
+                        "id": "passphrase",
+                        "type": "passphrase",
+                        "prompt": "Passphrase",
+                        "has_answer": True,
+                    }
+                ]
+            },
         }
 
     def test_settings_reject_wrong_key(self, client, lifecycle):
@@ -1178,3 +1237,260 @@ class TestAutoApproveDialSemantics:
         rsvp.decide(created["organizer_key"], created["event_id"], first["rsvp_id"], "deny")
         second = rsvp.submit_rsvp(created["event_id"], "Two")
         assert second["status"] == "approved"
+
+
+class TestKnockSettings:
+    """Organizer-configured knock questions and legacy passphrase migration."""
+
+    def _save(self, rsvp, created, questions):
+        return rsvp.update_rsvp_settings(
+            created["organizer_key"], created["event_id"], knock=questions
+        )
+
+    def test_knock_roundtrip_and_organizer_shape(self, rsvp, lifecycle, db):
+        """Saving a knock stores encrypted config and returns no secrets."""
+        created = _make_event(lifecycle)
+        result = self._save(rsvp, created, [_short_q(answers=["mira", "jo"]), _choice_q()])
+        assert result["knock_required"] is True
+        assert result["passphrase_required"] is False
+        questions = result["knock"]["questions"]
+        assert questions[0]["has_answer"] is True
+        assert questions[0]["answer_count"] == 2
+        assert questions[1]["correct"] == _oid(1)
+        blob = json.dumps(result)
+        assert "mira" not in blob
+        assert "$argon2" not in blob
+
+        settings = rsvp.get_rsvp_settings(created["organizer_key"], created["event_id"])
+        assert settings["knock_required"] is True
+        assert settings["knock"] == result["knock"]
+        raw = db.cursor.execute(
+            "SELECT rsvp_knock FROM events WHERE event_id = ?", (created["event_id"],)
+        ).fetchone()[0]
+        assert "mira" not in raw
+        assert "argon2" not in raw
+        stored = db.get_event(created["event_id"])["rsvp_knock"]
+        assert len(stored["questions"][0]["answers"]) == 2
+        assert all(h.startswith("$argon2") for h in stored["questions"][0]["answers"])
+
+    def test_legacy_passphrase_behavior_unchanged(self, rsvp, lifecycle):
+        """A legacy passphrase event keeps today's full public page + field."""
+        created = _make_event(lifecycle)
+        rsvp.update_rsvp_settings(created["organizer_key"], created["event_id"], passphrase="pw")
+        settings = rsvp.get_rsvp_settings(created["organizer_key"], created["event_id"])
+        assert settings["knock_required"] is False
+        assert settings["passphrase_required"] is True
+        assert settings["knock"]["questions"] == [
+            {
+                "id": "passphrase",
+                "type": "passphrase",
+                "prompt": "Passphrase",
+                "has_answer": True,
+            }
+        ]
+        view = rsvp.get_public_view(created["event_id"])
+        assert view["locked"] is False
+        assert view["knock_required"] is False
+        assert view["passphrase_required"] is True
+        assert view["event"]["description"] == "A test event"
+        with pytest.raises(RsvpValidationError, match="passphrase"):
+            rsvp.submit_rsvp(created["event_id"], "Ada")
+        result = rsvp.submit_rsvp(created["event_id"], "Ada", passphrase="pw")
+        assert result["status"] == "pending"
+
+    def test_migrate_legacy_passphrase_into_knock(self, rsvp, lifecycle, db):
+        """Saving the synthesized passphrase question moves the hash over."""
+        created = _make_event(lifecycle)
+        rsvp.update_rsvp_settings(created["organizer_key"], created["event_id"], passphrase="pw")
+        old_hash = db.get_event(created["event_id"])["rsvp_passphrase_hash"]
+        self._save(
+            rsvp,
+            created,
+            [{"id": "passphrase", "type": "passphrase", "prompt": "Passphrase"}],
+        )
+        event = db.get_event(created["event_id"])
+        assert event["rsvp_passphrase_hash"] is None
+        assert event["rsvp_knock"]["questions"][0]["answer"] == old_hash
+        view = rsvp.get_public_view(created["event_id"])
+        assert view["locked"] is True
+        token = rsvp.verify_knock(created["event_id"], {"passphrase": "pw"})["knock_token"]
+        result = rsvp.submit_rsvp(created["event_id"], "Ada", knock_token=token)
+        assert result["status"] == "pending"
+
+    def test_knock_edit_preserves_answers_and_invalidates_tokens(self, rsvp, lifecycle, db):
+        """Prompt edits keep hashes, rotate knock_id, and auto-approve leaves it."""
+        created = _make_event(lifecycle)
+        self._save(rsvp, created, [_short_q(answers=["mira"])])
+        stored = db.get_event(created["event_id"])["rsvp_knock"]
+        qid = stored["questions"][0]["id"]
+        old_hashes = stored["questions"][0]["answers"]
+        old_token = rsvp.verify_knock(created["event_id"], {qid: "mira"})["knock_token"]
+
+        self._save(rsvp, created, [_short_q("Who invited you really?", qid=qid)])
+        edited = db.get_event(created["event_id"])["rsvp_knock"]
+        assert edited["questions"][0]["answers"] == old_hashes
+        assert edited["knock_id"] != stored["knock_id"]
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.submit_rsvp(created["event_id"], "Ada", knock_token=old_token)
+        new_token = rsvp.verify_knock(created["event_id"], {qid: "mira"})["knock_token"]
+        assert rsvp.submit_rsvp(created["event_id"], "Ada", knock_token=new_token)["status"]
+
+        rsvp.update_rsvp_settings(created["organizer_key"], created["event_id"], auto_approve=2)
+        assert db.get_event(created["event_id"])["rsvp_knock"] == edited
+
+    def test_clear_knock_restores_public_view(self, rsvp, lifecycle, db):
+        """An empty knock list clears the gate and the stored config."""
+        created = _make_event(lifecycle)
+        self._save(rsvp, created, [_short_q(answers=["mira"])])
+        self._save(rsvp, created, [])
+        assert db.get_event(created["event_id"])["rsvp_knock"] is None
+        settings = rsvp.get_rsvp_settings(created["organizer_key"], created["event_id"])
+        assert settings["knock_required"] is False
+        assert settings["knock"] == {"questions": []}
+        view = rsvp.get_public_view(created["event_id"])
+        assert view["locked"] is False
+        assert view["knock_required"] is False
+        assert view["event"]["description"] == "A test event"
+        assert rsvp.submit_rsvp(created["event_id"], "Ada")["status"] == "pending"
+
+
+class TestKnockViewAndSubmit:
+    """Public view gating, knock verification, submission tokens, assets."""
+
+    def _configure(self, rsvp, created, questions=None):
+        questions = questions or [_short_q(answers=["mira"]), _choice_q()]
+        return rsvp.update_rsvp_settings(
+            created["organizer_key"], created["event_id"], knock=questions
+        )
+
+    def test_locked_view_hides_details(self, rsvp, lifecycle, db):
+        """Locked views expose only id/title/questions; token reveals all."""
+        created = _make_event(lifecycle)
+        event_id = created["event_id"]
+        db.set_event_flyer(event_id, "asset_x")
+        db.set_rsvp_card_style(event_id, json.dumps({"type": "preset", "id": "hatch"}))
+        db.cursor.execute(
+            "UPDATE events SET organizer_name = ?, slug = ? WHERE event_id = ?",
+            ("Club", "launch", event_id),
+        )
+        db.connection.commit()
+        self._configure(rsvp, created)
+        locked = rsvp.get_public_view(event_id)
+        assert locked["status"] == "live"
+        assert locked["locked"] is True
+        assert locked["knock_required"] is True
+        assert locked["event"] == {"id": event_id, "title": "Launch"}
+        assert set(locked["knock"]["questions"][0]) == {"id", "type", "prompt"}
+        assert "correct" not in locked["knock"]["questions"][1]
+        blob = json.dumps(locked)
+        for needle in (
+            "description",
+            "organizer_name",
+            "flyer_asset_id",
+            "card_style",
+            "passphrase_required",
+            "correct",
+            "$argon2",
+            "mira",
+        ):
+            assert needle not in blob
+
+        qid = db.get_event(event_id)["rsvp_knock"]["questions"][0]["id"]
+        cid = db.get_event(event_id)["rsvp_knock"]["questions"][1]["id"]
+        token = rsvp.verify_knock(event_id, {qid: "mira", cid: _oid(1)})["knock_token"]
+        unlocked = rsvp.get_public_view(event_id, token)
+        assert unlocked["locked"] is False
+        assert unlocked["knock_required"] is True
+        assert unlocked["passphrase_required"] is False
+        assert unlocked["event"]["description"] == "A test event"
+        assert unlocked["event"]["organizer_name"] == "Club"
+        assert unlocked["event"]["flyer_asset_id"] == "asset_x"
+        assert unlocked["event"]["card_style"] == {"type": "preset", "id": "hatch"}
+        by_slug = rsvp.get_public_view_by_slug("launch", token)
+        assert by_slug["locked"] is False
+
+    def test_verify_knock_returns_token_and_generic_failure(self, rsvp, lifecycle, db):
+        """Wrong answers all get the same generic error; right answers token."""
+        created = _make_event(lifecycle)
+        event_id = created["event_id"]
+        self._configure(rsvp, created)
+        qid = db.get_event(event_id)["rsvp_knock"]["questions"][0]["id"]
+        for bad in ({qid: "wrong"}, {}, {"q_unknown": "x"}):
+            with pytest.raises(RsvpValidationError, match=r"That's not the knock\."):
+                rsvp.verify_knock(event_id, bad)
+        cid = db.get_event(event_id)["rsvp_knock"]["questions"][1]["id"]
+        result = rsvp.verify_knock(event_id, {qid: "Mira", cid: _oid(1)})
+        assert result["knock_token"].startswith("v1.")
+        assert result["expires_at"]
+
+        with pytest.raises(RsvpNotFoundError):
+            rsvp.verify_knock("event_nope", {})
+        plain = _make_event(lifecycle, "Plain")
+        with pytest.raises(RsvpValidationError, match="no knock"):
+            rsvp.verify_knock(plain["event_id"], {})
+        wiped = _make_event(lifecycle, "Wiped")
+        db.wipe_event(wiped["event_id"])
+        with pytest.raises(RsvpGoneError):
+            rsvp.verify_knock(wiped["event_id"], {})
+
+    def test_submit_requires_knock_token(self, rsvp, lifecycle, db):
+        """Stored knock submissions need a matching token; passphrase ignored."""
+        created = _make_event(lifecycle)
+        event_id = created["event_id"]
+        self._configure(rsvp, created)
+        qid = db.get_event(event_id)["rsvp_knock"]["questions"][0]["id"]
+        cid = db.get_event(event_id)["rsvp_knock"]["questions"][1]["id"]
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.submit_rsvp(event_id, "Ada")
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.submit_rsvp(event_id, "Ada", passphrase="mira")
+        other = _make_event(lifecycle, "Other")
+        self._configure(rsvp, other)
+        other_token = rsvp.verify_knock(
+            other["event_id"],
+            {
+                db.get_event(other["event_id"])["rsvp_knock"]["questions"][0]["id"]: "mira",
+                db.get_event(other["event_id"])["rsvp_knock"]["questions"][1]["id"]: _oid(1),
+            },
+        )["knock_token"]
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.submit_rsvp(event_id, "Ada", knock_token=other_token)
+        token = rsvp.verify_knock(event_id, {qid: "mira", cid: _oid(1)})["knock_token"]
+        assert rsvp.submit_rsvp(event_id, "Ada", knock_token=token)["status"] == "pending"
+
+    def test_authorize_public_asset_credentials(self, rsvp, lifecycle, db):
+        """Gated assets accept a token or a granted key; pending keys fail."""
+        created = _make_event(lifecycle)
+        event_id = created["event_id"]
+        self._configure(rsvp, created)
+        qid = db.get_event(event_id)["rsvp_knock"]["questions"][0]["id"]
+        cid = db.get_event(event_id)["rsvp_knock"]["questions"][1]["id"]
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.authorize_public_asset(event_id)
+        token = rsvp.verify_knock(event_id, {qid: "mira", cid: _oid(1)})["knock_token"]
+        event, gated = rsvp.authorize_public_asset(event_id, knock_token=token)
+        assert gated is True and event["id"] == event_id
+        assert rsvp.authorize_public_asset(event_id, key=created["organizer_key"])[1] is True
+
+        approved = rsvp.submit_rsvp(event_id, "Approved", knock_token=token)
+        rsvp.decide(created["organizer_key"], event_id, approved["rsvp_id"], "approve")
+        assert rsvp.authorize_public_asset(event_id, key=approved["access_key"])[1] is True
+        pending = rsvp.submit_rsvp(event_id, "Pending", knock_token=token)
+        with pytest.raises(RsvpValidationError, match="Answer the knock first"):
+            rsvp.authorize_public_asset(event_id, key=pending["access_key"])
+
+        plain = _make_event(lifecycle, "Plain")
+        _, gated_plain = rsvp.authorize_public_asset(plain["event_id"])
+        assert gated_plain is False
+        wiped = _make_event(lifecycle, "Wiped")
+        db.wipe_event(wiped["event_id"])
+        with pytest.raises(RsvpGoneError):
+            rsvp.authorize_public_asset(wiped["event_id"])
+
+    def test_wipe_removes_knock_config(self, rsvp, lifecycle, db):
+        """Wiping an event removes its stored knock and reports ended."""
+        created = _make_event(lifecycle)
+        self._configure(rsvp, created)
+        db.wipe_event(created["event_id"])
+        assert db.get_event(created["event_id"]) is None
+        assert rsvp.get_public_view(created["event_id"])["status"] == "ended"
