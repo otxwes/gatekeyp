@@ -1887,6 +1887,7 @@ async function wsRsvps(main) {
         `<form id="rsvp-settings-form" class="inline-form" autocomplete="off">` +
         `<div class="field">` +
         `<label>Knock</label>` +
+        `<p class="field-hint">These questions are public — don't put secrets in prompts or options.</p>` +
         `<div id="rsvp-knock-list"></div>` +
         `<button class="btn btn-ghost btn-sm" type="button" id="rsvp-knock-add">Add question</button>` +
         `</div>` +

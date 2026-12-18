@@ -194,8 +194,8 @@ class TestBuildKnockConfig:
         assert re.fullmatch(r"q_[0-9a-f]{32}", choice["id"])
         assert len(short["answers"]) == 2
         for hashed in short["answers"]:
-            assert hashed.startswith("$argon2")
-            assert "Mira" not in hashed and "Jo" not in hashed
+            assert hashed.startswith("$argon2id$")
+            assert hashed not in {"Mira", "Jo"}
         assert short["answers"] != ["Mira", "Jo"]
         assert [o["id"] for o in choice["options"]] == [_oid(1), _oid(2)]
         assert choice["correct"] == _oid(1)
@@ -365,3 +365,5 @@ class TestKnockToken:
         )
         assert verify_knock_token(None, "event_1", "k_abc", secret=secret, now=now) is False
         assert verify_knock_token("garbage", "event_1", "k_abc", secret=secret, now=now) is False
+        assert verify_knock_token("v1.abc.ü", "event_1", "k_abc", secret=secret, now=now) is False
+        assert verify_knock_token("v1.ü.abc", "event_1", "k_abc", secret=secret, now=now) is False

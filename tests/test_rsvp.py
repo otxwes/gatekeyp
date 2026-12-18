@@ -1644,6 +1644,20 @@ class TestKnockRoutes:
         assert ok.status_code == 201
         assert ok.json()["status"] == "pending"
 
+    def test_non_ascii_knock_token_is_rejected_not_500(self, client, lifecycle):
+        """Non-ASCII tokens are treated as invalid (locked/403/400, never 500)."""
+        created = _make_event(lifecycle)
+        _set_flyer_over_http(client, created)
+        self._configure_http(client, created)
+        base = f"/api/events/{created['event_id']}/rsvp"
+        view = client.get(f"{base}/view", params={"knock": "v1.abc.ü"})
+        assert view.status_code == 200
+        assert view.json()["locked"] is True
+        assert client.get(f"{base}/flyer", params={"knock": "v1.abc.ü"}).status_code == 403
+        submit = client.post(f"{base}", json={"display_name": "Ada", "knock_token": "v1.abc.ü"})
+        assert submit.status_code == 400
+        assert submit.json()["detail"] == "Answer the knock first"
+
     def test_settings_knock_roundtrip_over_http(self, client, lifecycle):
         """Knock settings round-trip without leaking answers; bad input is 400."""
         created = _make_event(lifecycle)

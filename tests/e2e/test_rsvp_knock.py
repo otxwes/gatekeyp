@@ -100,6 +100,9 @@ def test_organizer_edit_invalidates_and_clear_restores(
     png.write_bytes(MEDIA_PNG)
     organizer.upload_flyer(png)
     organizer.tab("rsvps")
+    expect(organizer.page.locator("#rsvp-settings-form .field-hint")).to_contain_text(
+        "These questions are public"
+    )
     organizer.page.click("#rsvp-knock-add")
     card = organizer.page.locator(".knock-q").nth(0)
     card.locator(".knock-prompt").fill("Who invited you?")

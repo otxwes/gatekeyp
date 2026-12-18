@@ -429,7 +429,12 @@ def verify_knock_token(
     if len(parts) != _TOKEN_PARTS or parts[0] != "v1":
         return False
     signing_input = f"{parts[0]}.{parts[1]}"
-    if not hmac.compare_digest(parts[2], _sign(signing_input, secret)):
+    try:
+        provided_mac = parts[2].encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected_mac = _sign(signing_input, secret).encode("ascii")
+    if not hmac.compare_digest(provided_mac, expected_mac):
         return False
     try:
         payload = json.loads(_b64url_decode(parts[1]))
