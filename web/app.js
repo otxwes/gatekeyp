@@ -141,6 +141,17 @@ function withQuery(url, name, value) {
     return `${url}${sep}${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
 }
 
+/** Generate a well-formed server-compatible id (prefix + 32 hex chars). */
+function newId(prefix) {
+    const bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+    } else {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return `${prefix}_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
 /* Knock unlock tokens live only in this tab (sessionStorage + memory fallback). */
 const KNOCK_TOKEN_PREFIX = "gkp_knock_";
 const knockTokenMemory = new Map();
@@ -1812,10 +1823,25 @@ async function wsRsvps(main) {
     const dial = settings.auto_approve;
     const cardStyle = settings.card_style || { type: "none" };
     const flyerId = settings.flyer_asset_id || null;
-    const flyerUrl = coverFromCardStyle({ type: "flyer" }, org.eventId).url;
+    const knockRequired = Boolean(settings.knock_required);
+    const previewUrl = (url) =>
+        knockRequired && url ? withQuery(url, "key", org.organizerKey) : url;
+    const flyerUrl = previewUrl(coverFromCardStyle({ type: "flyer" }, org.eventId).url);
     let selectedCover = { ...coverFromCardStyle(cardStyle, org.eventId), file: null };
+    if (selectedCover.url) selectedCover.url = previewUrl(selectedCover.url);
     let flyerImage = null;
     let pendingCardUrl = null;
+    const knockQuestions = (settings.knock && settings.knock.questions ? settings.knock.questions : []).map((q) => ({
+        id: q.id || "",
+        type: q.type || "short_answer",
+        prompt: q.prompt || "",
+        has_answer: Boolean(q.has_answer),
+        answer_count: q.answer_count || 0,
+        options: (q.options || []).map((o) => ({ id: o.id, label: o.label })),
+        correct: q.correct || "",
+        answersText: "",
+        answerText: "",
+    }));
 
     const styleChips = COVER_PRESETS.map((p) => {
         const selected = (cardStyle.type === "none" && p.id === "none")
@@ -1860,11 +1886,9 @@ async function wsRsvps(main) {
         `<h3 class="card-title">Gate settings</h3>` +
         `<form id="rsvp-settings-form" class="inline-form" autocomplete="off">` +
         `<div class="field">` +
-        `<label class="check-wrap" for="rsvp-pass-on">` +
-        `<input type="checkbox" id="rsvp-pass-on"${settings.passphrase_required ? " checked" : ""}>` +
-        `<span>Require a passphrase to RSVP</span>` +
-        `</label>` +
-        `<input type="password" id="rsvp-pass" placeholder="${settings.passphrase_required ? "Passphrase is set (type to replace it)" : "Choose a passphrase"}" autocomplete="off">` +
+        `<label>Knock</label>` +
+        `<div id="rsvp-knock-list"></div>` +
+        `<button class="btn btn-ghost btn-sm" type="button" id="rsvp-knock-add">Add question</button>` +
         `</div>` +
         `<div class="field">` +
         `<label for="rsvp-auto">Auto-approve the first N RSVPs</label>` +
@@ -2039,9 +2063,10 @@ async function wsRsvps(main) {
             });
             const nextStyle = result.card_style || { type: "none" };
             selectedCover = { ...coverFromCardStyle(nextStyle, org.eventId), file: null };
+            if (selectedCover.url) selectedCover.url = previewUrl(selectedCover.url);
             if (nextStyle.type === "image" && nextStyle.url) {
                 try {
-                    selectedCover.image = await window.gkpInviteCard.loadCoverImage({ type: "image", url: nextStyle.url });
+                    selectedCover.image = await window.gkpInviteCard.loadCoverImage({ type: "image", url: previewUrl(nextStyle.url) });
                 } catch {
                     selectedCover = { type: "none", file: null };
                 }
@@ -2098,22 +2123,206 @@ async function wsRsvps(main) {
     });
 
 
-    // Gate settings. The API sets or clears the whole gate on each save (there
-    // is no "keep current passphrase" verb), so saving with the box ticked
-    // requires typing the passphrase again; unticking clears it on purpose.
+    // Knock builder: organizer-authored insider questions that gate the funnel.
+    const knockList = $("#rsvp-knock-list");
+    const knockAdd = $("#rsvp-knock-add");
+
+    const readKnockCard = (card, q) => {
+        const promptEl = card.querySelector(".knock-prompt");
+        if (promptEl) q.prompt = promptEl.value;
+        if (q.type === "short_answer") {
+            const ta = card.querySelector(".knock-answers");
+            if (ta) q.answersText = ta.value;
+        } else if (q.type === "passphrase") {
+            const inp = card.querySelector(".knock-passphrase");
+            if (inp) q.answerText = inp.value;
+        } else {
+            const labels = card.querySelectorAll(".knock-option-label");
+            q.options.forEach((o, i) => {
+                if (labels[i]) o.label = labels[i].value;
+            });
+            const picked = card.querySelector(".knock-correct:checked");
+            if (picked) q.correct = picked.value;
+        }
+    };
+
+    const renderKnockQuestions = () => {
+        if (!knockList) return;
+        knockList.innerHTML = knockQuestions
+            .map((q, idx) => {
+                const typeOptions = [
+                    ["short_answer", "Short answer"],
+                    ["choice", "Multiple choice"],
+                    ["passphrase", "Passphrase"],
+                ]
+                    .map(([value, label]) => `<option value="${value}"${q.type === value ? " selected" : ""}>${label}</option>`)
+                    .join("");
+                let fields = "";
+                if (q.type === "short_answer") {
+                    const ph = q.has_answer ? "Leave blank to keep current answers" : "One accepted answer per line";
+                    fields =
+                        `<textarea class="knock-answers" rows="2" placeholder="${ph}">${esc(q.answersText || "")}</textarea>` +
+                        (q.has_answer ? `<p class="field-hint">Answers set (${q.answer_count})</p>` : "");
+                } else if (q.type === "passphrase") {
+                    const ph = q.has_answer ? "Leave blank to keep current passphrase" : "Passphrase";
+                    fields =
+                        `<input type="password" class="knock-passphrase" placeholder="${ph}" value="${esc(q.answerText || "")}" autocomplete="off">` +
+                        (q.has_answer ? `<p class="field-hint">Passphrase set</p>` : "");
+                } else {
+                    if (!q.options || q.options.length < 2) {
+                        q.options = [
+                            { id: newId("o_"), label: "" },
+                            { id: newId("o_"), label: "" },
+                        ];
+                    }
+                    fields =
+                        q.options
+                            .map(
+                                (o, oi) =>
+                                    `<div class="knock-option">` +
+                                    `<input type="radio" class="knock-correct" name="knock-correct-${idx}" value="${esc(o.id)}"${q.correct === o.id ? " checked" : ""} aria-label="Correct option">` +
+                                    `<input type="text" class="knock-option-label" maxlength="128" value="${esc(o.label)}" placeholder="Option">` +
+                                    (q.options.length > 2
+                                        ? `<button type="button" class="btn btn-ghost btn-sm" data-knock-remove-option="${oi}" aria-label="Remove option">×</button>`
+                                        : "") +
+                                    `</div>`
+                            )
+                            .join("") +
+                        `<button type="button" class="btn btn-ghost btn-sm" data-knock-add-option>Add option</button>`;
+                }
+                return (
+                    `<div class="knock-q" data-index="${idx}" data-qid="${esc(q.id || "")}" data-type="${esc(q.type)}" data-has-answer="${q.has_answer ? "1" : "0"}">` +
+                    `<div class="knock-q-head">` +
+                    `<select class="knock-type" aria-label="Question type">${typeOptions}</select>` +
+                    `<button type="button" class="btn btn-ghost btn-sm" data-knock-remove>Remove</button>` +
+                    `</div>` +
+                    `<div class="field"><label>Prompt</label><input type="text" class="knock-prompt" maxlength="200" value="${esc(q.prompt)}"></div>` +
+                    `<div class="field">${fields}</div>` +
+                    `</div>`
+                );
+            })
+            .join("");
+        if (knockAdd) knockAdd.disabled = knockQuestions.length >= 5;
+    };
+
+    if (knockList) {
+        knockList.addEventListener("input", (event) => {
+            const card = event.target.closest(".knock-q");
+            if (!card) return;
+            const q = knockQuestions[Number(card.dataset.index)];
+            if (q) readKnockCard(card, q);
+        });
+        knockList.addEventListener("change", (event) => {
+            if (!event.target.classList.contains("knock-type")) return;
+            const card = event.target.closest(".knock-q");
+            const q = knockQuestions[Number(card.dataset.index)];
+            if (!q) return;
+            readKnockCard(card, q);
+            q.type = event.target.value;
+            q.has_answer = false;
+            q.answer_count = 0;
+            q.correct = "";
+            if (q.type === "choice" && (!q.options || q.options.length < 2)) {
+                q.options = [
+                    { id: newId("o_"), label: "" },
+                    { id: newId("o_"), label: "" },
+                ];
+            }
+            renderKnockQuestions();
+        });
+        knockList.addEventListener("click", (event) => {
+            const card = event.target.closest(".knock-q");
+            if (!card) return;
+            const idx = Number(card.dataset.index);
+            const q = knockQuestions[idx];
+            if (!q) return;
+            if (event.target.closest("[data-knock-remove]")) {
+                knockQuestions.splice(idx, 1);
+                renderKnockQuestions();
+                return;
+            }
+            readKnockCard(card, q);
+            if (event.target.closest("[data-knock-add-option]")) {
+                if (q.options.length < 10) {
+                    q.options.push({ id: newId("o_"), label: "" });
+                    renderKnockQuestions();
+                }
+            } else if (event.target.closest("[data-knock-remove-option]")) {
+                const removeBtn = event.target.closest("[data-knock-remove-option]");
+                const oi = Number(removeBtn.dataset.knockRemoveOption);
+                if (q.options.length > 2) {
+                    const [removed] = q.options.splice(oi, 1);
+                    if (removed && q.correct === removed.id) q.correct = "";
+                    renderKnockQuestions();
+                }
+            }
+        });
+    }
+    if (knockAdd) {
+        knockAdd.addEventListener("click", () => {
+            if (knockQuestions.length >= 5) return;
+            knockQuestions.push({
+                id: "",
+                type: "short_answer",
+                prompt: "",
+                has_answer: false,
+                answer_count: 0,
+                options: [],
+                correct: "",
+                answersText: "",
+                answerText: "",
+            });
+            renderKnockQuestions();
+        });
+    }
+    renderKnockQuestions();
+
+    const collectKnockPayload = () => {
+        const cards = $$("#rsvp-knock-list .knock-q", main);
+        const payload = [];
+        for (let i = 0; i < knockQuestions.length; i++) {
+            const q = knockQuestions[i];
+            const card = cards[i];
+            if (card) readKnockCard(card, q);
+            const prompt = (q.prompt || "").trim();
+            if (!prompt) return { error: "Each knock question needs a prompt." };
+            const item = { type: q.type, prompt };
+            if (q.id) item.id = q.id;
+            if (q.type === "short_answer") {
+                const lines = (q.answersText || "")
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                if (lines.length) item.answers = lines;
+                else if (!q.has_answer) return { error: "Each short-answer question needs an answer." };
+            } else if (q.type === "passphrase") {
+                const value = (q.answerText || "").trim();
+                if (value) item.answers = [value];
+                else if (!q.has_answer) return { error: "Each passphrase question needs an answer." };
+            } else {
+                const options = (q.options || []).map((o) => ({ id: o.id, label: (o.label || "").trim() }));
+                if (options.length < 2 || options.some((o) => !o.label)) {
+                    return { error: "Each multiple-choice question needs at least two labeled options." };
+                }
+                if (!q.correct || !options.some((o) => o.id === q.correct)) {
+                    return { error: "Each multiple-choice question needs one correct answer." };
+                }
+                item.options = options;
+                item.correct = q.correct;
+            }
+            payload.push(item);
+        }
+        return { payload };
+    };
+
     $("#rsvp-settings-form").addEventListener("submit", async (event) => {
         event.preventDefault();
         const noteEl = $("#rsvp-settings-note");
         const btn = $("#rsvp-settings-btn");
         note(noteEl, "");
-        const passOn = $("#rsvp-pass-on").checked;
-        const passValue = $("#rsvp-pass").value.trim();
-        if (passOn && !passValue && settings.passphrase_required) {
-            note(noteEl, "Type the passphrase again to keep the gate (or untick the box to remove it).", "error");
-            return;
-        }
-        if (passOn && !passValue) {
-            note(noteEl, "Type a passphrase, or untick the box to drop the gate.", "error");
+        const collected = collectKnockPayload();
+        if (collected.error) {
+            note(noteEl, collected.error, "error");
             return;
         }
         const autoRaw = $("#rsvp-auto").value.trim();
@@ -2128,15 +2337,14 @@ async function wsRsvps(main) {
                 method: "POST",
                 body: {
                     organizer_key: org.organizerKey,
-                    passphrase: passOn && passValue ? passValue : null,
+                    knock: collected.payload,
                     auto_approve: auto,
                 },
             });
-            note(noteEl, "Gate settings saved.", "ok");
             toast("RSVP gate updated.", "ok", "Saved");
+            await wsRsvps(main);
         } catch (err) {
             note(noteEl, err.message, "error");
-        } finally {
             btnBusy(btn, false);
         }
     });
