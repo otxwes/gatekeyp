@@ -179,6 +179,21 @@ def _choice_q(
     return payload
 
 
+def _set_knock_over_http(client: TestClient, created: dict, questions: list[dict]):
+    """Set the event's knock through the organizer settings route."""
+    return client.post(
+        f"/api/events/{created['event_id']}/rsvp/settings",
+        json={"organizer_key": created["organizer_key"], "knock": questions},
+    )
+
+
+def _knock_token_over_http(client: TestClient, event_id: str, answers: dict) -> str:
+    """Pass the knock over HTTP and return the unlock token."""
+    response = client.post(f"/api/events/{event_id}/rsvp/knock", json={"answers": answers})
+    assert response.status_code == 200, response.text
+    return response.json()["knock_token"]
+
+
 class TestSubmitRsvp:
     """Attendee submissions pre-mint grant-free keys, shown exactly once."""
 
@@ -857,6 +872,7 @@ class TestAppWiring:
             "/api/events/{event_id}/rsvp/list",
             "/api/events/{event_id}/rsvp/card-style",
             "/api/events/{event_id}/rsvp/card-cover",
+            "/api/events/{event_id}/rsvp/knock",
         }
     )
 
@@ -1494,3 +1510,161 @@ class TestKnockViewAndSubmit:
         db.wipe_event(created["event_id"])
         assert db.get_event(created["event_id"]) is None
         assert rsvp.get_public_view(created["event_id"])["status"] == "ended"
+
+
+class TestKnockRoutes:
+    """HTTP surface for the knock, gated view, images, submit and settings."""
+
+    def _configure_http(self, client, created):
+        response = _set_knock_over_http(client, created, [_short_q(answers=["mira"]), _choice_q()])
+        assert response.status_code == 200, response.text
+        questions = response.json()["knock"]["questions"]
+        return questions[0]["id"], questions[1]["id"]
+
+    def test_knock_route_returns_token_and_generic_failure(self, client, lifecycle):
+        """Wrong/missing/unknown answers get one generic 400; right gets token."""
+        created = _make_event(lifecycle)
+        qid, cid = self._configure_http(client, created)
+        url = f"/api/events/{created['event_id']}/rsvp/knock"
+        for bad in ({qid: "wrong"}, {}, {"q_unknown": "x"}):
+            response = client.post(url, json={"answers": bad})
+            assert response.status_code == 400
+            assert response.json() == {"detail": "That's not the knock."}
+        ok = client.post(url, json={"answers": {qid: "mira", cid: _oid(1)}})
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["knock_token"].startswith("v1.")
+        assert body["expires_at"]
+
+    def test_knock_route_rate_limited(self, client, lifecycle):
+        """The 11th knock attempt from one client gets 429 + Retry-After."""
+        created = _make_event(lifecycle)
+        qid, _ = self._configure_http(client, created)
+        url = f"/api/events/{created['event_id']}/rsvp/knock"
+        for _ in range(10):
+            assert client.post(url, json={"answers": {qid: "nope"}}).status_code == 400
+        throttled = client.post(url, json={"answers": {qid: "nope"}})
+        assert throttled.status_code == 429
+        assert throttled.headers["retry-after"] == "600"
+        assert throttled.json()["detail"] == "Too many attempts; try again later"
+
+    def test_knock_route_404_410_and_no_knock(self, client, lifecycle, db):
+        """Unknown → 404, wiped → 410, live event with no knock → 400."""
+        unknown = client.post("/api/events/event_nope/rsvp/knock", json={"answers": {}})
+        assert unknown.status_code == 404
+        plain = _make_event(lifecycle, "Plain")
+        no_knock = client.post(f"/api/events/{plain['event_id']}/rsvp/knock", json={"answers": {}})
+        assert no_knock.status_code == 400
+        assert no_knock.json()["detail"] == "This event has no knock"
+        wiped = _make_event(lifecycle, "Wiped")
+        self._configure_http(client, wiped)
+        db.wipe_event(wiped["event_id"])
+        gone = client.post(f"/api/events/{wiped['event_id']}/rsvp/knock", json={"answers": {}})
+        assert gone.status_code == 410
+
+    def test_view_locked_and_unlocked_over_http(self, client, lifecycle):
+        """Locked view hides details; header or query token unlocks it."""
+        created = _make_event(lifecycle)
+        qid, cid = self._configure_http(client, created)
+        url = f"/api/events/{created['event_id']}/rsvp/view"
+        locked = client.get(url)
+        assert locked.status_code == 200
+        assert locked.headers["cache-control"] == "no-store"
+        body = locked.json()
+        assert body["locked"] is True
+        assert body["knock_required"] is True
+        assert body["event"] == {"id": created["event_id"], "title": "Launch"}
+        assert "description" not in json.dumps(body)
+        assert "organizer_name" not in json.dumps(body)
+        assert "passphrase_required" not in json.dumps(body)
+        token = _knock_token_over_http(client, created["event_id"], {qid: "mira", cid: _oid(1)})
+        via_header = client.get(url, headers={"X-Knock-Token": token}).json()
+        assert via_header["locked"] is False
+        assert via_header["knock_required"] is True
+        assert via_header["event"]["description"] == "A test event"
+        via_query = client.get(url, params={"knock": token}).json()
+        assert via_query["locked"] is False
+
+    def test_gated_flyer_and_card_cover_require_credentials(self, client, lifecycle):
+        """Gated images need a token or granted key; responses are no-store."""
+        created = _make_event(lifecycle)
+        _set_flyer_over_http(client, created)
+        asset_id = _upload_media_over_http(client, created)
+        _set_card_style_over_http(client, created, {"type": "image", "asset_id": asset_id})
+        qid, cid = self._configure_http(client, created)
+        base = f"/api/events/{created['event_id']}/rsvp"
+        for route in ("flyer", "card-cover"):
+            denied = client.get(f"{base}/{route}")
+            assert denied.status_code == 403
+            assert denied.json()["detail"] == "Answer the knock first"
+        token = _knock_token_over_http(client, created["event_id"], {qid: "mira", cid: _oid(1)})
+        flyer = client.get(f"{base}/flyer", params={"knock": token})
+        assert flyer.status_code == 200
+        assert flyer.headers["cache-control"] == "private, no-store"
+        assert "etag" not in flyer.headers
+        cover = client.get(f"{base}/card-cover", headers={"X-Knock-Token": token})
+        assert cover.status_code == 200
+        assert cover.headers["cache-control"] == "private, no-store"
+        assert "etag" not in cover.headers
+        for route in ("flyer", "card-cover"):
+            organizer = client.get(f"{base}/{route}", params={"key": created["organizer_key"]})
+            assert organizer.status_code == 200
+        approved = client.post(
+            f"{base}",
+            json={"display_name": "Approved", "knock_token": token},
+        ).json()
+        client.post(
+            f"{base}/decide",
+            json={
+                "organizer_key": created["organizer_key"],
+                "rsvp_id": approved["rsvp_id"],
+                "decision": "approve",
+            },
+        )
+        granted = client.get(f"{base}/flyer", params={"key": approved["access_key"]})
+        assert granted.status_code == 200
+        pending = client.post(
+            f"{base}", json={"display_name": "Pending", "knock_token": token}
+        ).json()
+        pending_resp = client.get(f"{base}/flyer", params={"key": pending["access_key"]})
+        assert pending_resp.status_code == 403
+
+    def test_submit_requires_knock_token_over_http(self, client, lifecycle):
+        """Stored knock submissions need a token; token unlocks the funnel."""
+        created = _make_event(lifecycle)
+        qid, cid = self._configure_http(client, created)
+        url = f"/api/events/{created['event_id']}/rsvp"
+        denied = client.post(url, json={"display_name": "Ada"})
+        assert denied.status_code == 400
+        assert denied.json()["detail"] == "Answer the knock first"
+        ignored = client.post(url, json={"display_name": "Ada", "passphrase": "mira"})
+        assert ignored.status_code == 400
+        token = _knock_token_over_http(client, created["event_id"], {qid: "mira", cid: _oid(1)})
+        ok = client.post(url, json={"display_name": "Ada", "knock_token": token})
+        assert ok.status_code == 201
+        assert ok.json()["status"] == "pending"
+
+    def test_settings_knock_roundtrip_over_http(self, client, lifecycle):
+        """Knock settings round-trip without leaking answers; bad input is 400."""
+        created = _make_event(lifecycle)
+        url = f"/api/events/{created['event_id']}/rsvp/settings"
+        save = _set_knock_over_http(client, created, [_short_q(answers=["mira"]), _choice_q()])
+        assert save.status_code == 200
+        body = save.json()
+        assert body["knock_required"] is True
+        assert body["knock"]["questions"][0]["has_answer"] is True
+        assert "mira" not in json.dumps(body)
+        assert "$argon2" not in json.dumps(body)
+        read = client.get(url, params={"key": created["organizer_key"]})
+        assert read.status_code == 200
+        assert read.json()["knock"] == body["knock"]
+        cleared = _set_knock_over_http(client, created, [])
+        assert cleared.status_code == 200
+        assert cleared.json()["knock_required"] is False
+        assert cleared.json()["knock"] == {"questions": []}
+        for bad in (
+            [_short_q(f"Q{i}", ["a"]) for i in range(6)],
+            [_short_q("", ["a"])],
+            [_choice_q(correct_index=0) | {"correct": _oid(9)}],
+        ):
+            assert _set_knock_over_http(client, created, bad).status_code == 400

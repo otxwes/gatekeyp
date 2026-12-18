@@ -37,6 +37,30 @@ if TYPE_CHECKING:
 _RETRY_AFTER_SECONDS = "600"
 
 
+class KnockOptionInput(BaseModel):
+    """One multiple-choice option in an organizer knock payload."""
+
+    id: str | None = Field(default=None, max_length=64)
+    label: str = Field(default="", max_length=128)
+
+
+class KnockQuestionInput(BaseModel):
+    """One knock question in an organizer settings payload."""
+
+    id: str | None = Field(default=None, max_length=64)
+    type: str = Field(default="", max_length=32)
+    prompt: str = Field(default="", max_length=200)
+    answers: list[str] | None = Field(default=None, max_length=10)
+    options: list[KnockOptionInput] | None = Field(default=None, max_length=10)
+    correct: str | None = Field(default=None, max_length=64)
+
+
+class KnockRequest(BaseModel):
+    """Attendee answers to the event's knock questions."""
+
+    answers: dict[str, str] = Field(default_factory=dict)
+
+
 class RsvpSubmissionRequest(BaseModel):
     """Request to RSVP to an event (unauthenticated, rate limited)."""
 
@@ -44,6 +68,7 @@ class RsvpSubmissionRequest(BaseModel):
     contact: str | None = Field(default=None, max_length=MAX_CONTACT_LENGTH)
     passphrase: str | None = Field(default=None, max_length=MAX_CONTACT_LENGTH)
     message: str | None = Field(default=None, max_length=MAX_MESSAGE_LENGTH)
+    knock_token: str | None = Field(default=None, max_length=1024)
     # Honeypot: humans never see this field (hidden in the form). Bots that
     # fill it get a canned acknowledgement and nothing is stored or minted.
     website: str | None = Field(default=None, max_length=256)
@@ -71,6 +96,7 @@ class RsvpSettingsRequest(BaseModel):
     )
     passphrase: str | None = Field(default=None, max_length=MAX_CONTACT_LENGTH)
     auto_approve: int | None = Field(default=None, ge=0, le=MAX_AUTO_APPROVE)
+    knock: list[KnockQuestionInput] | None = None
 
 
 class RsvpCardStyleRequest(BaseModel):
@@ -82,6 +108,11 @@ class RsvpCardStyleRequest(BaseModel):
         max_length=2048,
     )
     style: dict = Field(...)
+
+
+def _request_knock_token(request: Request, knock: str | None) -> str | None:
+    """Read the knock token from the header or the query string."""
+    return request.headers.get("x-knock-token") or knock
 
 
 def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
@@ -115,6 +146,7 @@ def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
                 contact=body.contact,
                 passphrase=body.passphrase,
                 message=body.message,
+                knock_token=body.knock_token,
             )
         except RsvpValidationError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
@@ -123,34 +155,64 @@ def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
         except RsvpGoneError as err:
             raise HTTPException(status_code=410, detail=str(err)) from err
 
+    @router.post("/api/events/{event_id}/rsvp/knock")
+    def verify_knock(event_id: str, body: KnockRequest, request: Request) -> dict:
+        """Verify the attendee's knock answers and return an unlock token."""
+        client_id = request.client.host if request.client else "unknown"
+        if not service.knock_rate_limiter.allow(client_id):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many attempts; try again later",
+                headers={"Retry-After": _RETRY_AFTER_SECONDS},
+            )
+        try:
+            return service.verify_knock(event_id, body.answers)
+        except RsvpValidationError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except RsvpNotFoundError as err:
+            raise HTTPException(status_code=404, detail=str(err)) from err
+        except RsvpGoneError as err:
+            raise HTTPException(status_code=410, detail=str(err)) from err
+
     @router.get("/api/events/{event_id}/rsvp/view")
-    def rsvp_public_view(event_id: str) -> JSONResponse:
+    def rsvp_public_view(event_id: str, request: Request, knock: str | None = None) -> JSONResponse:
         """Minimal public RSVP-page data: title, description, gate flags."""
         try:
-            view = service.get_public_view(event_id)
+            view = service.get_public_view(event_id, _request_knock_token(request, knock))
         except RsvpNotFoundError as err:
             raise HTTPException(status_code=404, detail="Event not found") from err
         return JSONResponse(view, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/events/by-slug/{slug}/rsvp/view")
-    def rsvp_public_view_by_slug(slug: str) -> JSONResponse:
+    def rsvp_public_view_by_slug(
+        slug: str, request: Request, knock: str | None = None
+    ) -> JSONResponse:
         """Resolve a human-readable share slug to an event's public RSVP view."""
         try:
-            view = service.get_public_view_by_slug(slug)
+            view = service.get_public_view_by_slug(slug, _request_knock_token(request, knock))
         except RsvpNotFoundError as err:
             raise HTTPException(status_code=404, detail="Event not found") from err
         return JSONResponse(view, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/events/{event_id}/rsvp/flyer")
-    def rsvp_public_flyer(event_id: str) -> Response:
-        """Serve the event poster on the public funnel (no key; a poster)."""
+    def rsvp_public_flyer(
+        event_id: str,
+        request: Request,
+        knock: str | None = None,
+        key: str | None = None,
+    ) -> Response:
+        """Serve the event poster; gated by knock token or event key."""
         try:
-            view = service.get_public_view(event_id)
+            event, gated = service.authorize_public_asset(
+                event_id, knock_token=_request_knock_token(request, knock), key=key
+            )
+        except RsvpValidationError as err:
+            raise HTTPException(status_code=403, detail=str(err)) from err
         except RsvpNotFoundError as err:
             raise HTTPException(status_code=404, detail="Event not found") from err
-        if view["status"] == "ended":
-            raise HTTPException(status_code=410, detail="This event has ended")
-        asset_id = view["event"]["flyer_asset_id"]
+        except RsvpGoneError as err:
+            raise HTTPException(status_code=410, detail="This event has ended") from err
+        asset_id = event.get("flyer_asset_id")
         if asset_id is None:
             raise HTTPException(status_code=404, detail="No flyer for this event")
         try:
@@ -161,25 +223,42 @@ def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
         if asset is None:
             raise HTTPException(status_code=404, detail="Flyer not found")
         filename = quote(asset["filename"])
+        headers = {
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        if gated:
+            headers["Cache-Control"] = "private, no-store"
+        else:
+            # Public poster, immutable per asset id: browsers may cache it
+            # for a day instead of re-downloading + re-decrypting the blob
+            # on every funnel visit. Gated posters are never cached.
+            headers["Cache-Control"] = "public, max-age=86400"
+            headers["ETag"] = f'"{asset_id}"'
         return Response(
             content=asset["data"],
             media_type=asset["mime_type"],
-            headers={
-                "Content-Disposition": f'inline; filename="{filename}"',
-                # Public poster, immutable per asset id: browsers may cache it
-                # for a day instead of re-downloading + re-decrypting the blob
-                # on every funnel visit. The view stays no-store; a wiped
-                # event's funnel renders "Event ended" while a visitor's
-                # cached poster copy is beyond server control anyway.
-                "Cache-Control": "public, max-age=86400",
-                "ETag": f'"{asset_id}"',
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=headers,
         )
 
     @router.get("/api/events/{event_id}/rsvp/card-cover")
-    def rsvp_card_cover(event_id: str) -> Response:
-        """Serve the organizer's dedicated card image (public, no key)."""
+    def rsvp_card_cover(
+        event_id: str,
+        request: Request,
+        knock: str | None = None,
+        key: str | None = None,
+    ) -> Response:
+        """Serve the organizer's dedicated card image; gated like the flyer."""
+        try:
+            _, gated = service.authorize_public_asset(
+                event_id, knock_token=_request_knock_token(request, knock), key=key
+            )
+        except RsvpValidationError as err:
+            raise HTTPException(status_code=403, detail=str(err)) from err
+        except RsvpNotFoundError as err:
+            raise HTTPException(status_code=404, detail="Event not found") from err
+        except RsvpGoneError as err:
+            raise HTTPException(status_code=410, detail="This event has ended") from err
         try:
             asset = service.get_card_cover_asset(event_id)
         except RsvpNotFoundError as err:
@@ -191,18 +270,19 @@ def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
             message = "Card cover could not be decrypted"
             raise HTTPException(status_code=500, detail=message) from err
         filename = quote(asset["filename"])
+        headers = {
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        if gated:
+            headers["Cache-Control"] = "private, no-store"
+        else:
+            headers["Cache-Control"] = "public, max-age=86400"
+            headers["ETag"] = f'"{asset["id"]}"'
         return Response(
             content=asset["data"],
             media_type=asset["mime_type"],
-            headers={
-                "Content-Disposition": f'inline; filename="{filename}"',
-                # Same public, immutable-per-asset caching as the flyer. The
-                # image carries no key material and stops being served when
-                # the event is wiped or the style changes.
-                "Cache-Control": "public, max-age=86400",
-                "ETag": f'"{asset["id"]}"',
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=headers,
         )
 
     @router.post("/api/events/{event_id}/rsvp/decide")
@@ -225,13 +305,15 @@ def build_rsvp_router(  # noqa: C901, PLR0915 - many routes
 
     @router.post("/api/events/{event_id}/rsvp/settings")
     def update_rsvp_settings(event_id: str, body: RsvpSettingsRequest) -> dict:
-        """Set the RSVP gate: optional passphrase + auto-approve dial."""
+        """Set the RSVP gate: knock questions or legacy passphrase + dial."""
+        knock = [q.model_dump() for q in body.knock] if body.knock is not None else None
         try:
             return service.update_rsvp_settings(
                 body.organizer_key,
                 event_id,
                 passphrase=body.passphrase,
                 auto_approve=body.auto_approve,
+                knock=knock,
             )
         except RsvpValidationError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
